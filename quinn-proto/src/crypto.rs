@@ -160,11 +160,11 @@ pub trait ServerConfig: Send + Sync {
     ) -> Box<dyn Session>;
     /// get jls upstream addr
     fn jls_upstream_addr(&self) -> Option<String> {
-        unimplemented!()
+        None
     }
     /// rate limit for jls in unit of bps
     fn jls_rate_limit(&self) -> u64 {
-        unimplemented!()
+        u64::MAX
     }
 }
 
