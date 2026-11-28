@@ -208,6 +208,40 @@ impl Frame {
         }
     }
 
+    /// Whether this frame may be carried in a 0-RTT packet
+    ///
+    /// See RFC 9000 §12.4 (Table 3) and §12.5. Both CONNECTION_CLOSE types are permitted, as 0-RTT
+    /// belongs to the application data packet number space. ACK_FREQUENCY and IMMEDIATE_ACK are
+    /// excluded because `min_ack_delay` must not be remembered across connections.
+    pub(crate) fn allow_in_0rtt(&self) -> bool {
+        use Frame::*;
+        match self {
+            Padding
+            | Ping
+            | ResetStream(_)
+            | StopSending(_)
+            | Stream(_)
+            | MaxData(_)
+            | MaxStreamData { .. }
+            | MaxStreams { .. }
+            | DataBlocked { .. }
+            | StreamDataBlocked { .. }
+            | StreamsBlocked { .. }
+            | NewConnectionId(_)
+            | PathChallenge(_)
+            | Close(_)
+            | Datagram(_) => true,
+            Ack(_)
+            | Crypto(_)
+            | NewToken(_)
+            | RetireConnectionId { .. }
+            | PathResponse(_)
+            | AckFrequency(_)
+            | ImmediateAck
+            | HandshakeDone => false,
+        }
+    }
+
     pub(crate) fn is_ack_eliciting(&self) -> bool {
         !matches!(*self, Self::Ack(_) | Self::Padding | Self::Close(_))
     }
@@ -586,7 +620,14 @@ impl Iter {
         let ty = self.bytes.get::<FrameType>()?;
         self.last_ty = Some(ty);
         Ok(match ty {
-            FrameType::PADDING => Frame::Padding,
+            FrameType::PADDING => {
+                // Consume the whole run of padding at once. Initial packets are padded to at
+                // least 1200 bytes, and decoding every zero byte as a frame of its own is a
+                // noticeable part of a server's CPU time per handshake.
+                let run = self.bytes.iter().take_while(|&&byte| byte == 0).count();
+                self.bytes.advance(run);
+                Frame::Padding
+            }
             FrameType::RESET_STREAM => Frame::ResetStream(ResetStream {
                 id: self.bytes.get()?,
                 error_code: self.bytes.get()?,
@@ -960,6 +1001,18 @@ mod test {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
+    }
+
+    #[test]
+    fn padding_run_is_one_frame() {
+        let mut buf = vec![0; 1100];
+        buf.push(FrameType::PING.0 as u8);
+        buf.extend_from_slice(&[0; 50]);
+        let frames = frames(buf);
+        assert_eq!(frames.len(), 3);
+        assert_matches!(frames[0], Frame::Padding);
+        assert_matches!(frames[1], Frame::Ping);
+        assert_matches!(frames[2], Frame::Padding);
     }
 
     #[test]

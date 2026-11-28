@@ -6,10 +6,8 @@ use bytes::BytesMut;
 #[cfg(feature = "ring")]
 use ring::aead;
 pub use rustls::Error;
-#[cfg(feature = "__rustls-post-quantum-test")]
-use rustls::NamedGroup;
 use rustls::{
-    self, CipherSuite,
+    self, CipherSuite, HandshakeKind, NamedGroup, ProtocolVersion,
     client::danger::ServerCertVerifier,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName},
     quic::{Connection, HeaderProtectionKey, KeyChange, PacketKey, Secrets, Suite, Version},
@@ -70,19 +68,13 @@ impl crypto::Session for TlsSession {
             protocol_version: match &self.inner {
                 Connection::Client(session) => session.protocol_version(),
                 Connection::Server(session) => session.protocol_version(),
-            }
-            .map(|x| -> Box<dyn Any> { Box::new(x) }),
+            }?,
             cipher_suite: match &self.inner {
                 Connection::Client(session) => session.negotiated_cipher_suite(),
                 Connection::Server(session) => session.negotiated_cipher_suite(),
-            }
-            .map(|suite| -> Box<dyn Any> { Box::new(suite.suite()) }),
-            #[cfg(feature = "__rustls-post-quantum-test")]
-            negotiated_key_exchange_group: self
-                .inner
-                .negotiated_key_exchange_group()
-                .expect("key exchange group is negotiated")
-                .name(),
+            }?
+            .suite(),
+            key_exchange_group: self.inner.negotiated_key_exchange_group()?.name(),
         }))
     }
 
@@ -134,7 +126,14 @@ impl crypto::Session for TlsSession {
                 Connection::Client(_) => false,
                 Connection::Server(session) => session.server_name().is_some(),
             };
-            if self.inner.alpn_protocol().is_some() || have_server_name || !self.is_handshaking() {
+            // After a HelloRetryRequest, the server knows the name but picks the protocol only
+            // from the client's next ClientHello
+            if self.inner.alpn_protocol().is_some()
+                || (have_server_name
+                    && self.inner.handshake_kind()
+                        != Some(HandshakeKind::FullWithHelloRetryRequest))
+                || !self.is_handshaking()
+            {
                 self.got_handshake_data = true;
                 return Ok(true);
             }
@@ -306,13 +305,12 @@ pub struct HandshakeData {
     ///
     /// Always `None` for outgoing connections
     pub server_name: Option<String>,
-    /// The protocol version negotiated with the peer, if any
-    pub protocol_version: Option<Box<dyn Any>>,
-    /// The cipher suite negotiated with the peer, if any
-    pub cipher_suite: Option<Box<dyn Any>>,
+    /// The protocol version negotiated with the peer
+    pub protocol_version: ProtocolVersion,
+    /// The cipher suite negotiated with the peer
+    pub cipher_suite: CipherSuite,
     /// The key exchange group negotiated with the peer
-    #[cfg(feature = "__rustls-post-quantum-test")]
-    pub negotiated_key_exchange_group: NamedGroup,
+    pub key_exchange_group: NamedGroup,
 }
 
 /// A QUIC-compatible TLS client configuration
