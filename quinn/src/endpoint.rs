@@ -1012,6 +1012,13 @@ impl RecvState {
         loop {
             match socket.poll_recv(cx, &mut iovs, &mut metas) {
                 Poll::Ready(Ok(msgs)) => {
+                    // Stamp each batch when it is read, not with the time the driver was
+                    // polled: this loop can run for up to `RECV_TIME_BOUND`, while
+                    // connection tasks keep sending on other threads. A stale receive
+                    // time can precede the send time of the packet being acknowledged,
+                    // which yields a zero RTT sample and pins `min_rtt` (and BBR's BDP
+                    // estimate) at zero.
+                    let now = runtime.now();
                     self.recv_limiter.record_work(msgs);
                     // Copy the received batch into `datagrams` and split each datagram off as
                     // an owned slice. We can't read directly into `datagrams` and drop
