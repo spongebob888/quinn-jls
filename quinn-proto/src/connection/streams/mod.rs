@@ -185,6 +185,31 @@ impl RecvStream<'_> {
 
         Ok(Some(code))
     }
+
+    /// Override [`TransportConfig::stream_receive_window()`] for this stream
+    ///
+    /// Useful when streams on the same connection have different flow control needs, such as
+    /// raising the window on a large transfer for higher throughput without letting other streams
+    /// buffer as much, or lowering it (down to `0`) to throttle or pause a stream that the
+    /// application is not ready to read from yet.
+    ///
+    /// Lowering the window does not retract credit already advertised to the peer, so data up to
+    /// that limit may still arrive, and no new credit is issued until reads consume the excess.
+    ///
+    /// [`TransportConfig::stream_receive_window()`]: crate::TransportConfig::stream_receive_window
+    pub fn set_window(&mut self, window: VarInt) -> Result<(), ClosedStream> {
+        let hash_map::Entry::Occupied(mut entry) = self.state.recv.entry(self.id) else {
+            return Err(ClosedStream { _private: () });
+        };
+        let stream = get_or_insert_recv(entry.get_mut(), self.state.stream_receive_window);
+        if stream.stopped {
+            return Err(ClosedStream { _private: () });
+        }
+        if stream.set_window(window.into()).should_transmit() {
+            self.pending.max_stream_data.insert(self.id);
+        }
+        Ok(())
+    }
 }
 
 /// Access to streams
@@ -250,7 +275,7 @@ impl<'a> SendStream<'a> {
     ///
     /// [1]: Self::write_limit
     /// [2]: Self::mark_blocked
-    fn write_limit_or_mark_blocked(&mut self) -> Result<usize, WriteError> {
+    pub fn write_limit_or_mark_blocked(&mut self) -> Result<usize, WriteError> {
         let limit = self.write_limit()?;
         if limit == 0 {
             self.mark_blocked();
@@ -262,7 +287,7 @@ impl<'a> SendStream<'a> {
     /// Get how many bytes could be written immediately
     ///
     /// Always returns `Ok(0)` if blocked, never returns `WriteError::Blocked`.
-    fn write_limit(&self) -> Result<usize, WriteError> {
+    pub fn write_limit(&self) -> Result<usize, WriteError> {
         if self.conn_state.is_closed() {
             return Ok(0);
         }
@@ -279,11 +304,13 @@ impl<'a> SendStream<'a> {
     /// Ensure that a [`StreamEvent::Writable`] event is emitted once [`write_limit`][2]
     /// transitions from `Ok(0)` to a non-zero value
     ///
-    /// It is invalid to call this if `self.write_limit() != Ok(0)`.
+    /// # Panics
+    ///
+    /// Panics if `self.write_limit() != Ok(0)`.
     ///
     /// [2]: Self::write_limit
-    fn mark_blocked(&mut self) {
-        debug_assert_eq!(
+    pub fn mark_blocked(&mut self) {
+        assert_eq!(
             self.write_limit(),
             Ok(0),
             "Called mark_blocked when write_limit is not Ok(0)"
@@ -329,20 +356,26 @@ impl<'a> SendStream<'a> {
     /// Immediately write the entirety of `chunk` on the given stream, which must fit within
     /// `write_limit`
     ///
-    /// It is invalid to call this if `self.write_limit()` is `Err` or less than `chunk.len()`.
-    fn write_immediate(&mut self, chunk: Bytes) {
-        debug_assert!(
+    /// # Panics
+    ///
+    /// Panics if `self.write_limit()` is `Err` or less than `chunk.len()`.
+    pub fn write_immediate(&mut self, chunk: Bytes) {
+        assert!(
             self.write_limit()
                 .is_ok_and(|write_limit| write_limit >= chunk.len()),
             "Called write_immediate when write_limit is Err or less than chunk.len()"
         );
+
+        if chunk.is_empty() {
+            return;
+        }
 
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
             .state
             .send
             .get_mut(&self.id)
-            .unwrap() // Unwrap safety: write_limit() would have returned Err(ClosedStream)
+            .unwrap() // Unwrap safety: would have already panicked or short-circuited
             .get_or_insert_with(|| Send::new(max_send_data));
 
         let was_pending = stream.is_pending();
