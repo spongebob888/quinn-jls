@@ -68,6 +68,13 @@ impl UdpSocketState {
             cmsg_platform_space +=
                 unsafe { libc::CMSG_SPACE(size_of::<libc::in6_pktinfo>() as _) as usize };
         }
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            // Account for the `UDP_GRO` segment size and the `SCM_TIMESTAMPNS` receive timestamp
+            cmsg_platform_space += unsafe {
+                libc::CMSG_SPACE(size_of::<libc::c_int>() as _)
+                    + libc::CMSG_SPACE(size_of::<libc::timespec>() as _)
+            } as usize;
+        }
 
         assert!(
             cmsg::LEN
@@ -636,7 +643,9 @@ fn recv_via_recvmmsg(
     bufs: &mut [IoSliceMut<'_>],
     meta: &mut [RecvMeta],
 ) -> io::Result<usize> {
-    let mut names = [MaybeUninit::<libc::sockaddr_storage>::uninit(); BATCH_SIZE];
+    // SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel only writes the
+    // address's own length, so the storage must be initialized up front.
+    let mut names = [unsafe { mem::zeroed::<libc::sockaddr_storage>() }; BATCH_SIZE];
     let mut ctrls = [cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit()); BATCH_SIZE];
     let mut hdrs = unsafe { mem::zeroed::<[libc::mmsghdr; BATCH_SIZE]>() };
     let max_msg_count = bufs.len().min(BATCH_SIZE);
@@ -680,7 +689,9 @@ pub(crate) fn recv_single(
     bufs: &mut [IoSliceMut<'_>],
     meta: &mut [RecvMeta],
 ) -> io::Result<usize> {
-    let mut name = MaybeUninit::<libc::sockaddr_storage>::uninit();
+    // SAFETY: an all-zero `sockaddr_storage` is a valid value. The kernel only writes the
+    // address's own length, so the storage must be initialized up front.
+    let mut name = unsafe { mem::zeroed::<libc::sockaddr_storage>() };
     let mut ctrl = cmsg::Aligned(MaybeUninit::<[u8; cmsg::LEN]>::uninit());
     let mut hdr = unsafe { mem::zeroed::<libc::msghdr>() };
     let n = loop {
@@ -794,11 +805,11 @@ fn prepare_msg(
 #[cfg_attr(apple_fast, allow(dead_code))] // Unused when apple_fast is enabled
 fn prepare_recv(
     buf: &mut IoSliceMut<'_>,
-    name: &mut MaybeUninit<libc::sockaddr_storage>,
+    name: &mut libc::sockaddr_storage,
     ctrl: &mut cmsg::Aligned<MaybeUninit<[u8; cmsg::LEN]>>,
     hdr: &mut libc::msghdr,
 ) {
-    hdr.msg_name = name.as_mut_ptr() as _;
+    hdr.msg_name = name as *mut _ as _;
     hdr.msg_namelen = size_of::<libc::sockaddr_storage>() as _;
     hdr.msg_iov = buf as *mut IoSliceMut<'_> as *mut libc::iovec;
     hdr.msg_iovlen = 1;
@@ -808,11 +819,10 @@ fn prepare_recv(
 }
 
 pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
-    name: &MaybeUninit<libc::sockaddr_storage>,
+    name: &libc::sockaddr_storage,
     hdr: &M,
     len: usize,
 ) -> io::Result<RecvMeta> {
-    let name = unsafe { name.assume_init() };
     let mut ctrl = ControlMetadata {
         ecn_bits: 0,
         dst_ip: None,
@@ -829,7 +839,7 @@ pub(crate) fn decode_recv<M: cmsg::MsgHdr<ControlMessage = libc::cmsghdr>>(
     Ok(RecvMeta {
         len,
         stride: ctrl.stride,
-        addr: decode_socket_addr(&name)?,
+        addr: decode_socket_addr(name)?,
         ecn: EcnCodepoint::from_bits(ctrl.ecn_bits),
         dst_ip: ctrl.dst_ip,
         interface_index: ctrl.interface_index,

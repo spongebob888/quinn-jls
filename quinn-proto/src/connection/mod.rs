@@ -176,7 +176,7 @@ pub struct Connection {
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
-    spaces: [PacketSpace; 3],
+    spaces: [PacketSpace; SpaceId::VALUES.len()],
     /// Highest usable packet number space
     highest_space: SpaceId,
     /// 1-RTT keys used prior to a key update
@@ -204,6 +204,8 @@ pub struct Connection {
     /// Authenticated 1-RTT packets that arrived before the handshake completed, to be processed
     /// once it has
     early_1rtt: Vec<EarlyPacket>,
+    /// Packets that arrived before their keys, to be processed once those keys are available
+    undecryptable: Vec<UndecryptablePacket>,
     /// Why the connection was lost, if it has been
     error: Option<ConnectionError>,
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
@@ -332,6 +334,7 @@ impl Connection {
             timers: TimerTable::default(),
             authentication_failures: 0,
             early_1rtt: Vec::new(),
+            undecryptable: Vec::new(),
             error: None,
             #[cfg(test)]
             packet_number_filter: match config.deterministic_packet_numbers {
@@ -488,7 +491,7 @@ impl Connection {
         }
 
         // If we need to send a probe, make sure we have something to send.
-        for space in SpaceId::iter() {
+        for space in SpaceId::VALUES {
             if space != SpaceId::Data {
                 self.spaces[space].maybe_queue_probe(false, false, &self.streams);
                 continue;
@@ -549,12 +552,10 @@ impl Connection {
         let mut congestion_blocked = false;
 
         // Iterate over all spaces and find data to send
-        let mut space_idx = 0;
-        let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
-        // This loop will potentially spend multiple iterations in the same `SpaceId`,
-        // so we cannot trivially rewrite it to take advantage of `SpaceId::iter()`.
-        while space_idx < spaces.len() {
-            let space_id = spaces[space_idx];
+        // This loop will potentially spend multiple iterations in the same `SpaceId`, so we use a
+        // peekable iterator and advance it explicitly
+        let mut space_ids = SpaceId::VALUES.into_iter().peekable();
+        while let Some(&space_id) = space_ids.peek() {
             // Number of bytes available for frames if this is a 1-RTT packet. We're guaranteed to
             // be able to send an individual frame at least this large in the next 1-RTT
             // packet. This could be generalized to support every space, but it's only needed to
@@ -568,7 +569,7 @@ impl Connection {
             // Is there data or a close message to send in this space?
             let can_send = self.space_can_send(space_id, frame_space_1rtt);
             if can_send.is_empty() && (!close || self.spaces[space_id].crypto.is_none()) {
-                space_idx += 1;
+                space_ids.next();
                 continue;
             }
 
@@ -640,7 +641,7 @@ impl Connection {
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
                     if self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window() {
-                        space_idx += 1;
+                        space_ids.next();
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
                         // blocking loss probes queued for higher spaces.
@@ -879,7 +880,7 @@ impl Connection {
                     // Send a close frame in every possible space for robustness, per RFC9000
                     // "Immediate Close during the Handshake". Don't bother trying to send anything
                     // else.
-                    space_idx += 1;
+                    space_ids.next();
                     continue;
                 }
             }
@@ -945,7 +946,7 @@ impl Connection {
             // Keep information about the packet around until it gets finalized
             sent_frames = Some(sent);
 
-            // Don't increment space_idx.
+            // Don't advance space_ids.
             // We stay in the current space and check if there is more data to send.
         }
 
@@ -1154,6 +1155,15 @@ impl Connection {
     pub fn handle_event(&mut self, event: ConnectionEvent) {
         use ConnectionEventInner::*;
         match event.0 {
+            CidsExhausted(now) => {
+                if !self.state.is_closed() {
+                    self.error = Some(ConnectionError::CidsExhausted);
+                    self.close_inner(
+                        now,
+                        TransportError::INTERNAL_ERROR("connection ID allocation exhausted").into(),
+                    );
+                }
+            }
             Datagram(DatagramConnectionEvent {
                 now,
                 remote,
@@ -1918,7 +1928,8 @@ impl Connection {
     }
 
     fn loss_time_and_space(&self) -> Option<(Instant, SpaceId)> {
-        SpaceId::iter()
+        SpaceId::VALUES
+            .into_iter()
             .filter_map(|id| Some((self.spaces[id].loss_time?, id)))
             .min_by_key(|&(time, _)| time)
     }
@@ -1937,7 +1948,7 @@ impl Connection {
         }
 
         let mut result = None;
-        for space in SpaceId::iter() {
+        for space in SpaceId::VALUES {
             if !self.spaces[space].has_in_flight() {
                 continue;
             }
@@ -2357,6 +2368,22 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        // Keep packets that a reordered server flight brings ahead of their keys
+        if self.side.is_client()
+            && partial_decode
+                .space()
+                .is_some_and(|space| space > self.highest_space)
+            && self.undecryptable.len() < MAX_UNDECRYPTABLE_PACKETS
+        {
+            trace!("buffering packet that arrived before its keys");
+            self.undecryptable.push(UndecryptablePacket {
+                remote,
+                ecn,
+                packet: partial_decode,
+            });
+            return;
+        }
+
         if let Some(decoded) = packet_crypto::unprotect_header(
             partial_decode,
             &self.spaces,
@@ -2365,6 +2392,14 @@ impl Connection {
             self.peer_params.stateless_reset_token,
         ) {
             self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
+        }
+
+        // The packet just handled may have brought keys
+        for early in mem::take(&mut self.undecryptable) {
+            match early.packet.space().cmp(&Some(self.highest_space)) {
+                cmp::Ordering::Greater => self.undecryptable.push(early),
+                _ => self.handle_decode(now, early.remote, early.ecn, early.packet),
+            }
         }
     }
 
@@ -4149,7 +4184,7 @@ pub enum ConnectionError {
     /// The local application closed the connection
     #[error("closed")]
     LocallyClosed,
-    /// The connection could not be created because not enough of the CID space is available
+    /// The connection could not be created or continued because no new CID could be allocated
     ///
     /// Try using longer connection IDs.
     #[error("CIDs exhausted")]
@@ -4292,11 +4327,21 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
     Duration::from_micros(params.max_ack_delay.0 * 1000)
 }
 
+/// A packet received before the keys of its packet number space were available
+struct UndecryptablePacket {
+    remote: SocketAddr,
+    ecn: Option<EcnCodepoint>,
+    packet: PartialDecode,
+}
+
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
 
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;
+
+/// Maximum number of packets buffered until the keys of their packet number space are available
+const MAX_UNDECRYPTABLE_PACKETS: usize = 4;
 
 /// An authenticated 1-RTT packet received before the handshake completed
 struct EarlyPacket {
