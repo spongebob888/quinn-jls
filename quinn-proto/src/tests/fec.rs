@@ -1,508 +1,582 @@
 use super::*;
 
-fn transport(scheme: FecScheme) -> TransportConfig {
-    let mut fec = FecConfig::default();
-    fec.source_symbols(4)
-        .encoder_schemes(&[scheme])
-        .decoder_schemes(&[scheme]);
-    let mut transport = TransportConfig::default();
-    transport
-        .fec_config(Some(fec))
-        .enable_segmentation_offload(false)
-        .deterministic_packet_numbers(true);
-    transport
+fn config() -> FecConfig {
+    FecConfig::new(6, 4, Duration::from_millis(10)).unwrap()
 }
 
 #[test]
 fn fec_datagram_loss_and_late_originals() {
     let _guard = subscribe();
-    for scheme in [FecScheme::Xor, FecScheme::ReedSolomon] {
-        for reverse in [false, true] {
-            let mut server = server_config();
-            let mut config = transport(scheme);
-            let capture = capture_fec(&mut config);
-            server.transport_config(Arc::new(config));
-            let mut client = client_config();
-            let mut config = transport(scheme);
-            let client_capture = capture_fec(&mut config);
-            client.transport_config(Arc::new(config));
-            let mut pair = Pair::new(Default::default(), server);
-            let (client_ch, server_ch) = pair.connect_with(client);
-            let (sender, ch, receiver, recv_ch, capture) = if reverse {
-                (
-                    &mut pair.server,
-                    server_ch,
-                    &mut pair.client,
-                    client_ch,
-                    capture,
-                )
-            } else {
-                (
-                    &mut pair.client,
-                    client_ch,
-                    &mut pair.server,
-                    server_ch,
-                    client_capture,
-                )
-            };
-            let expected: Vec<_> = (0..4)
-                .map(|i| Bytes::from(vec![i; 100 + i as usize]))
-                .collect();
-            for data in &expected {
-                sender
-                    .connections
-                    .get_mut(&ch)
-                    .unwrap()
-                    .datagrams()
-                    .send(data.clone(), false)
-                    .unwrap();
-                sender.drive_outgoing(pair.time);
-            }
-            let captured = capture.lock().unwrap();
-            assert_eq!(captured.iter().filter(|(_, s, _)| *s).count(), 4);
-            assert_eq!(
-                captured.iter().filter(|(_, _, r)| *r).count(),
-                if scheme == FecScheme::Xor { 1 } else { 2 }
-            );
-            let missing = if scheme == FecScheme::Xor { 1 } else { 2 };
-            let mut delayed = Vec::new();
-            for (transmit, bytes) in sender.outbound.drain(..) {
-                assert!(transmit.segment_size.is_none());
-                let source = captured
-                    .iter()
-                    .any(|(identity, s, _)| *s && identity == &bytes);
-                if source && delayed.len() < missing {
-                    delayed.push((transmit.ecn, bytes));
-                } else {
-                    receiver
-                        .inbound
-                        .push_back((pair.time, transmit.ecn, bytes.into()));
-                }
-            }
-            drop(captured);
-            let before = receiver.connections[&recv_ch].stats();
-            receiver.drive(pair.time, sender.addr);
-            let stats = receiver.connections[&recv_ch].stats();
-            assert_eq!(stats.fec.recovered, missing as u64);
-            assert_eq!(stats.path.rtt, before.path.rtt);
-            assert_eq!(stats.path.cwnd, before.path.cwnd);
-            assert_eq!(stats.path.lost_packets, before.path.lost_packets);
-            let conn = receiver.connections.get_mut(&recv_ch).unwrap();
-            let mut actual: Vec<_> = iter::from_fn(|| conn.datagrams().recv()).collect();
-            actual.sort();
-            let mut sorted = expected.clone();
-            sorted.sort();
-            assert_eq!(actual, sorted);
-            for (ecn, bytes) in delayed {
-                receiver.inbound.push_back((pair.time, ecn, bytes.into()));
-            }
-            receiver.drive(pair.time, sender.addr);
-            assert!(
-                receiver
-                    .connections
-                    .get_mut(&recv_ch)
-                    .unwrap()
-                    .datagrams()
-                    .recv()
-                    .is_none()
-            );
-            assert_eq!(
-                receiver.connections[&recv_ch].stats().fec.recovered,
-                missing as u64
-            );
-        }
-    }
-}
-
-#[test]
-fn fec_negotiation_disabled_and_independent_directions() {
-    let _guard = subscribe();
-    for client_enabled in [false, true] {
-        for server_enabled in [false, true] {
-            let mut server = server_config();
-            if server_enabled {
-                server.transport_config(Arc::new(transport(FecScheme::Xor)));
-            }
-            let mut client = client_config();
-            if client_enabled {
-                client.transport_config(Arc::new(transport(FecScheme::Xor)));
-            }
-            let mut pair = Pair::new(Default::default(), server);
-            let (c, s) = pair.connect_with(client);
-            for _ in 0..4 {
-                pair.client_datagrams(c)
-                    .send(Bytes::from_static(b"ordinary"), false)
-                    .unwrap();
-                pair.drive();
-            }
-            assert_eq!(
-                pair.client_conn_mut(c).stats().fec.sources_tx != 0,
-                client_enabled && server_enabled
-            );
-            assert!(pair.server_datagrams(s).recv().is_some());
-        }
-    }
-    let mut server = server_config();
-    let mut config = transport(FecScheme::ReedSolomon);
-    config
-        .fec
-        .as_mut()
-        .unwrap()
-        .decoder_schemes(&[FecScheme::Xor]);
-    server.transport_config(Arc::new(config));
     let mut client = client_config();
-    let mut config = transport(FecScheme::Xor);
-    config
-        .fec
-        .as_mut()
-        .unwrap()
-        .decoder_schemes(&[FecScheme::ReedSolomon]);
-    client.transport_config(Arc::new(config));
-    let mut pair = Pair::new(Default::default(), server);
+    let mut transport = TransportConfig::default();
+    transport
+        .enable_segmentation_offload(true)
+        .deterministic_packet_numbers(true);
+    let capture = capture_fec(&mut transport);
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
     let (c, s) = pair.connect_with(client);
-    for _ in 0..4 {
-        pair.client_datagrams(c)
-            .send(Bytes::from_static(b"xor"), false)
-            .unwrap();
-        pair.server_datagrams(s)
-            .send(Bytes::from_static(b"rs"), false)
-            .unwrap();
-        pair.drive();
-    }
-    assert_eq!(pair.client_conn_mut(c).stats().fec.repairs_tx, 1);
-    assert_eq!(pair.server_conn_mut(s).stats().fec.repairs_tx, 2);
-}
-
-#[test]
-fn fec_fragmented_client_hello_and_hello_retry() {
-    use crypto::{ClientConfig as _, ServerConfig as _};
-    let mut params = TransportParameters::default();
-    params.fec_encode = Some(crate::fec::config::Schemes::new(&[
-        FecScheme::ReedSolomon,
-        FecScheme::Xor,
-    ]));
-    params.fec_decode = params.fec_encode;
-    params.fec_sources = Some(4u32.into());
-    let client_crypto = Arc::new(client_crypto_with_alpn(vec![b"fec".to_vec()]));
-    let mut client = client_crypto
-        .start_session(1, "localhost", &params)
-        .unwrap();
-    let server_crypto = Arc::new(server_crypto_with_alpn(vec![b"fec".to_vec()]));
-    let mut server = server_crypto.start_session(1, &params);
-    assert!(server.is_handshaking());
-    assert!(server.handshake_data().is_none());
-    assert!(server.peer_identity().is_none());
-    assert!(server.early_crypto().is_none());
-    assert!(server.local_transport_parameters().is_none());
-    let mut hello = Vec::new();
-    assert!(client.write_handshake(&mut hello).is_none());
-    for (i, byte) in hello.iter().enumerate() {
-        server.read_handshake(&[*byte]).unwrap();
-        if i + 1 < hello.len() {
-            assert!(server.local_transport_parameters().is_none());
-        }
-    }
-    let selected = server.local_transport_parameters().unwrap();
-    assert_eq!(
-        selected.fec_encode.unwrap().singleton(),
-        Some(FecScheme::ReedSolomon)
-    );
-    assert_eq!(
-        selected.fec_decode.unwrap().singleton(),
-        Some(FecScheme::ReedSolomon)
-    );
-    let mut provider = default_provider();
-    provider
-        .kx_groups
-        .retain(|g| g.name() == rustls::NamedGroup::secp256r1);
-    let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
-    let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CERTIFIED_KEY.cert.der().clone()],
-            PrivateKeyDer::from(key),
-        )
-        .unwrap();
-    crypto.alpn_protocols = vec![b"fec".to_vec()];
-    let mut config =
-        ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(crypto).unwrap()));
-    config.transport_config(Arc::new(transport(FecScheme::ReedSolomon)));
-    let mut pair = Pair::new(Default::default(), config);
-    let mut config = ClientConfig::new(Arc::new(client_crypto_with_alpn(vec![b"fec".to_vec()])));
-    config.transport_config(Arc::new(transport(FecScheme::ReedSolomon)));
-    let (c, _) = pair.connect_with(config);
-    for _ in 0..4 {
-        pair.client_datagrams(c)
-            .send(Bytes::from_static(b"hello retry"), false)
-            .unwrap();
-        pair.drive();
-    }
-    assert_eq!(pair.client_conn_mut(c).stats().fec.repairs_tx, 2);
-}
-
-#[test]
-fn fec_retry_and_stream_fallback() {
-    let _guard = subscribe();
-    let mut server = server_config();
-    server.transport_config(Arc::new(transport(FecScheme::Xor)));
-    let mut client = client_config();
-    client.transport_config(Arc::new(transport(FecScheme::Xor)));
-    let mut pair = Pair::new(Default::default(), server);
-    pair.server.handle_incoming = Box::new(validate_incoming);
-    let (c, s) = pair.connect_with(client);
-    let stream = pair.client_streams(c).open(Dir::Uni).unwrap();
-    let data = vec![7; 16 * 1024];
-    assert_eq!(
-        pair.client_send(c, stream).write(&data).unwrap(),
-        data.len()
-    );
-    pair.client_send(c, stream).finish().unwrap();
-    pair.client.drive_outgoing(pair.time);
-    // Ordinary STREAM loss remains repairable by normal QUIC retransmission.
-    pair.client.outbound.pop_front();
+    pair.server_conn_mut(s).arm_fec_receive(config()).unwrap();
+    let ready = pair.server_streams(s).open(Dir::Uni).unwrap();
+    pair.server_send(s, ready).write(b"ready").unwrap();
+    pair.server_send(s, ready).finish().unwrap();
     pair.drive();
-    assert_eq!(pair.server_streams(s).accept(Dir::Uni), Some(stream));
-    let mut recv = pair.server_recv(s, stream);
+    assert_eq!(pair.client_streams(c).accept(Dir::Uni), Some(ready));
+    let mut recv = pair.client_recv(c, ready);
     let mut chunks = recv.read(true).unwrap();
-    let mut actual = Vec::new();
-    while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
-        actual.extend_from_slice(&chunk.bytes);
-    }
-    assert_eq!(actual, data);
+    assert_eq!(chunks.next(5).unwrap().unwrap().bytes, &b"ready"[..]);
     let _ = chunks.finalize();
+    pair.client_conn_mut(c)
+        .enable_fec_transmit(config())
+        .unwrap();
+    let reverse = FecConfig::new(7, 4, Duration::ZERO).unwrap();
+    let client = pair.client_conn_mut(c);
+    client.arm_fec_receive(reverse).unwrap();
+    client.arm_fec_receive(reverse).unwrap();
+    assert_eq!(
+        client.arm_fec_receive(config()),
+        Err(FecError::AlreadyConfigured)
+    );
+    assert_eq!(
+        client.enable_fec_transmit(reverse),
+        Err(FecError::AlreadyConfigured)
+    );
+
+    let expected: Vec<_> = (0..4).map(|i| Bytes::from(vec![0; 100 + i])).collect();
+    for data in &expected {
+        pair.client_datagrams(c).send(data.clone(), false).unwrap();
+        pair.client.drive_outgoing(pair.time);
+    }
+    let captured = capture.lock().unwrap();
+    assert_eq!(captured.iter().filter(|(_, s, _)| *s).count(), 4);
+    assert_eq!(captured.iter().filter(|(_, _, r)| *r).count(), 2);
+    let mut delayed = Vec::new();
+    for (tx, bytes) in pair.client.outbound.drain(..) {
+        assert!(tx.segment_size.is_none());
+        if captured.iter().any(|(id, s, _)| *s && id == &bytes) && delayed.len() < 2 {
+            delayed.push((tx.ecn, bytes));
+        } else {
+            pair.server
+                .inbound
+                .push_back((pair.time, tx.ecn, bytes.into()));
+        }
+    }
+    drop(captured);
+    let before = pair.server_conn_mut(s).stats();
+    pair.server.drive(pair.time, pair.client.addr);
+    let after = pair.server_conn_mut(s).stats();
+    assert_eq!(after.fec.recovered, 2);
+    assert_eq!(after.frame_tx.repair_ack, 1);
+    assert_eq!(after.path.rtt, before.path.rtt);
+    assert_eq!(after.path.cwnd, before.path.cwnd);
+    assert_eq!(after.path.lost_packets, before.path.lost_packets);
+    let mut actual: Vec<_> = iter::from_fn(|| pair.server_datagrams(s).recv()).collect();
+    actual.sort();
+    assert_eq!(actual, expected);
+    for (ecn, bytes) in delayed {
+        pair.server
+            .inbound
+            .push_back((pair.time, ecn, bytes.into()));
+    }
+    pair.server.drive(pair.time, pair.client.addr);
+    assert!(pair.server_datagrams(s).recv().is_none());
+    assert_eq!(pair.server_conn_mut(s).stats().fec.sources_tx, 0);
 }
 
 #[test]
-fn fec_resumption_does_not_remember_selections() {
-    let _guard = subscribe();
-    let mut server = server_config();
-    server.transport_config(Arc::new(transport(FecScheme::Xor)));
-    let mut client = client_config();
-    let mut config = transport(FecScheme::Xor);
-    let capture = capture_fec(&mut config);
-    client.transport_config(Arc::new(config));
-    let mut replacement = server.clone();
-    let mut pair = Pair::new(Default::default(), server);
-    pair.server.handle_incoming = Box::new(validate_incoming);
-    let (c, _) = pair.connect_with(client.clone());
-    for _ in 0..4 {
-        pair.client_datagrams(c)
-            .send(Bytes::from_static(b"coded"), false)
-            .unwrap();
-        pair.drive();
-    }
-    assert_eq!(pair.client_conn_mut(c).stats().fec.repairs_tx, 1);
-    let now = pair.time;
-    pair.client_conn_mut(c).close(now, VarInt(0), Bytes::new());
-    pair.drive();
-    // Keep the same TLS ticket store, but remove the server's current FEC offers.
-    replacement.transport_config(Arc::new(TransportConfig::default()));
-    pair.server.set_server_config(Some(Arc::new(replacement)));
-    capture.lock().unwrap().clear();
-    let c = pair.begin_connect(client);
-    assert!(pair.client_conn_mut(c).has_0rtt());
-    for _ in 0..4 {
-        pair.client_datagrams(c)
-            .send(Bytes::from_static(b"early"), false)
-            .unwrap();
-    }
-    pair.client.drive_outgoing(pair.time);
-    assert!(capture.lock().unwrap().is_empty());
+fn fec_activation_requires_established_connection_and_is_directional() {
+    let mut pair = Pair::default();
+    let c = pair.begin_connect(client_config());
+    assert_eq!(
+        pair.client_conn_mut(c).enable_fec_transmit(config()),
+        Err(FecError::NotEstablished)
+    );
     pair.drive();
     let s = pair.server.assert_accept();
-    assert!(pair.client_conn_mut(c).accepted_0rtt());
-    assert_eq!(
-        pair.server_datagrams(s).recv(),
-        Some(Bytes::from_static(b"early"))
-    );
-    for _ in 0..4 {
-        pair.client_datagrams(c)
-            .send(Bytes::from_static(b"ordinary"), false)
-            .unwrap();
-        pair.drive();
-    }
-    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 0);
-    assert!(capture.lock().unwrap().is_empty());
-}
-
-#[test]
-fn fec_custom_crypto_without_selection_support() {
-    struct StaticCrypto(Arc<QuicServerConfig>);
-    impl crypto::ServerConfig for StaticCrypto {
-        fn initial_keys(
-            &self,
-            version: u32,
-            cid: ConnectionId,
-        ) -> Result<crypto::Keys, crypto::UnsupportedVersion> {
-            self.0.initial_keys(version, cid)
-        }
-        fn retry_tag(&self, version: u32, cid: ConnectionId, packet: &[u8]) -> [u8; 16] {
-            self.0.retry_tag(version, cid, packet)
-        }
-        fn start_session(
-            self: Arc<Self>,
-            version: u32,
-            params: &TransportParameters,
-        ) -> Box<dyn crypto::Session> {
-            assert!(params.fec_encode.is_none() && params.fec_decode.is_none());
-            self.0.clone().start_session(version, params)
-        }
-    }
-    let mut server = ServerConfig::with_crypto(Arc::new(StaticCrypto(Arc::new(server_crypto()))));
-    server.transport_config(Arc::new(transport(FecScheme::Xor)));
-    let mut client = client_config();
-    client.transport_config(Arc::new(transport(FecScheme::Xor)));
-    let mut pair = Pair::new(Default::default(), server);
-    let (c, s) = pair.connect_with(client);
-    for _ in 0..4 {
-        pair.client_datagrams(c)
-            .send(Bytes::from_static(b"ordinary"), false)
-            .unwrap();
-        pair.drive();
-    }
-    assert!(pair.server_datagrams(s).recv().is_some());
-    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 0);
-}
-
-#[test]
-fn fec_jls_authenticated_handshake() {
-    let _guard = subscribe();
-    let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
-    let mut tls =
-        QuicServerConfig::inner(vec![CERTIFIED_KEY.cert.der().clone()], key.into()).unwrap();
-    tls.jls_config =
-        rustls::jls::JlsServerConfig::new("fec-test".into(), "fec-key".into(), None, None).into();
-    let mut server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
-    server.transport_config(Arc::new(transport(FecScheme::ReedSolomon)));
-    let mut roots = RootCertStore::empty();
-    roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.jls_config = rustls::jls::JlsClientConfig::new("fec-test", "fec-key");
-    let mut client = ClientConfig::new(Arc::new(
-        crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
-    ));
-    client.transport_config(Arc::new(transport(FecScheme::ReedSolomon)));
-    let mut pair = Pair::new(Default::default(), server);
-    let (c, s) = pair.connect_with(client);
-    for _ in 0..4 {
-        pair.client_datagrams(c)
-            .send(Bytes::from_static(b"authenticated FEC"), false)
-            .unwrap();
-        pair.drive();
-    }
-    assert_eq!(pair.client_conn_mut(c).stats().fec.repairs_tx, 2);
-    assert_eq!(iter::from_fn(|| pair.server_datagrams(s).recv()).count(), 4);
-}
-
-#[test]
-fn fec_stream_retransmission_is_not_recoded() {
-    let _guard = subscribe();
-    let mut server = server_config();
-    server.transport_config(Arc::new(transport(FecScheme::Xor)));
-    let mut client = client_config();
-    let mut config = transport(FecScheme::Xor);
-    let capture = capture_fec(&mut config);
-    client.transport_config(Arc::new(config));
-    let mut pair = Pair::new(Default::default(), server);
-    let (c, s) = pair.connect_with(client);
-    let stream = pair.client_streams(c).open(Dir::Uni).unwrap();
-    pair.client_send(c, stream)
-        .write(b"retransmission fallback")
+    pair.finish_connect(c, s);
+    pair.client_datagrams(c)
+        .send(Bytes::from_static(b"ordinary"), false)
         .unwrap();
-    pair.client_send(c, stream).finish().unwrap();
-    pair.client.drive_outgoing(pair.time);
-    let identities = capture.lock().unwrap();
-    let before = pair.client.outbound.len();
-    pair.client.outbound.retain(|(_, data)| {
-        !identities
-            .iter()
-            .any(|(bytes, source, _)| *source && data == bytes)
-    });
-    assert_eq!(before - pair.client.outbound.len(), 1);
-    drop(identities);
     pair.drive();
-    assert_eq!(pair.server_streams(s).accept(Dir::Uni), Some(stream));
-    let mut recv = pair.server_recv(s, stream);
-    let mut chunks = recv.read(true).unwrap();
-    assert_eq!(
-        chunks.next(usize::MAX).unwrap().unwrap().bytes,
-        &b"retransmission fallback"[..]
-    );
-    assert!(chunks.next(usize::MAX).unwrap().is_none());
-    let _ = chunks.finalize();
-    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 1);
-    assert_eq!(pair.client_conn_mut(c).stats().fec.repairs_tx, 0);
+    assert_eq!(pair.server_datagrams(s).recv().unwrap(), &b"ordinary"[..]);
+    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 0);
+    pair.client_conn_mut(c).arm_fec_receive(config()).unwrap();
+    pair.server_conn_mut(s).arm_fec_receive(config()).unwrap();
+    pair.client_conn_mut(c)
+        .enable_fec_transmit(config())
+        .unwrap();
+    pair.server_conn_mut(s)
+        .enable_fec_transmit(config())
+        .unwrap();
+    pair.client_datagrams(c)
+        .send(Bytes::from_static(b"client"), false)
+        .unwrap();
+    pair.server_datagrams(s)
+        .send(Bytes::from_static(b"server"), false)
+        .unwrap();
+    pair.drive();
+    assert_eq!(pair.server_datagrams(s).recv().unwrap(), &b"client"[..]);
+    assert_eq!(pair.client_datagrams(c).recv().unwrap(), &b"server"[..]);
+    for conn in [
+        pair.client_conn_mut(c).stats(),
+        pair.server_conn_mut(s).stats(),
+    ] {
+        assert_eq!(conn.fec.sources_tx, 1);
+        assert_eq!(conn.fec.repairs_tx, 1);
+        assert_eq!(conn.frame_tx.repair_ack, 0);
+    }
 }
 
 #[test]
-fn fec_key_update_and_gso_stream_delivery() {
+fn fec_stream_fin_and_fallback() {
     let _guard = subscribe();
-    for scheme in [FecScheme::Xor, FecScheme::ReedSolomon] {
-        let mut server = server_config();
-        let mut config = transport(scheme);
-        config.enable_segmentation_offload(true);
-        let config = Arc::new(config);
-        server.transport_config(config.clone());
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Feedback {
+        Early,
+        Queued,
+        InFlight,
+        Lost,
+        NoRepair,
+    }
+
+    for (feedback, fin_only) in [
+        (Feedback::Early, false),
+        (Feedback::Early, true),
+        (Feedback::Queued, false),
+        (Feedback::Queued, true),
+        (Feedback::InFlight, false),
+        (Feedback::Lost, false),
+        (Feedback::NoRepair, false),
+    ] {
+        let retransmit = matches!(
+            feedback,
+            Feedback::InFlight | Feedback::Lost | Feedback::NoRepair
+        );
         let mut client = client_config();
-        client.transport_config(config);
-        let mut pair = Pair::new(Default::default(), server);
+        let mut transport = TransportConfig::default();
+        transport
+            .deterministic_packet_numbers(true)
+            .mtu_discovery_config(None)
+            .packet_threshold(2);
+        let capture = capture_fec(&mut transport);
+        client.transport_config(Arc::new(transport));
+        let mut pair = Pair::default();
         let (c, s) = pair.connect_with(client);
-        for index in 0..4 {
-            if index == 2 {
-                pair.client_conn_mut(c).force_key_update();
-            }
-            pair.client_datagrams(c)
-                .send(Bytes::from_static(b"key update"), false)
-                .unwrap();
-            pair.drive();
-        }
-        assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 4);
-        assert_eq!(
-            pair.client_conn_mut(c).stats().fec.repairs_tx,
-            if scheme == FecScheme::Xor { 1 } else { 2 }
-        );
-        assert_eq!(iter::from_fn(|| pair.server_datagrams(s).recv()).count(), 4);
+        let fec = FecConfig::new(2, 1, Duration::ZERO).unwrap();
+        pair.server_conn_mut(s).arm_fec_receive(fec).unwrap();
+        pair.client_conn_mut(c).enable_fec_transmit(fec).unwrap();
         let stream = pair.client_streams(c).open(Dir::Uni).unwrap();
-        let data = vec![23; 64 * 1024];
-        assert_eq!(
-            pair.client_send(c, stream).write(&data).unwrap(),
-            data.len()
-        );
+        let data = if fin_only {
+            &b""[..]
+        } else {
+            &b"stream contents"[..]
+        };
+        if !fin_only {
+            pair.client_send(c, stream).write(data).unwrap();
+        }
         pair.client_send(c, stream).finish().unwrap();
+        let before = pair.client_conn_mut(c).stats();
+        pair.client.drive_outgoing(pair.time);
+        let captured = capture.lock().unwrap();
+        assert_eq!(captured.iter().filter(|(_, s, _)| *s).count(), 1);
+        assert_eq!(captured.iter().filter(|(_, _, r)| *r).count(), 1);
+        let repair = pair
+            .client
+            .outbound
+            .drain(..)
+            .find(|(_, bytes)| {
+                captured
+                    .iter()
+                    .any(|(id, _, repair)| *repair && id == bytes)
+            })
+            .unwrap();
+        pair.client.outbound.clear();
+        drop(captured);
+
+        let send_repair = |pair: &mut Pair| {
+            let (tx, data) = &repair;
+            pair.server
+                .inbound
+                .push_back((pair.time, tx.ecn, data.as_ref().into()));
+            pair.drive_server();
+            pair.client.drive_incoming(pair.time, pair.server.addr);
+        };
+        let trigger_loss = |pair: &mut Pair| {
+            // ACK later, real packets to declare the withheld original lost, without PTO.
+            for _ in 0..2 {
+                pair.client_conn_mut(c).ping();
+                pair.drive_client();
+            }
+            pair.drive_server();
+            pair.client.drive_incoming(pair.time, pair.server.addr);
+            pair.client.deliver_connection_events(c);
+        };
+
+        if matches!(feedback, Feedback::Early | Feedback::Lost) {
+            send_repair(&mut pair);
+            if feedback == Feedback::Lost {
+                pair.client.discard_connection_events(c);
+            } else {
+                pair.client.deliver_connection_events(c);
+                let after = pair.client_conn_mut(c).stats();
+                assert_eq!(after.frame_rx.repair_ack - before.frame_rx.repair_ack, 1);
+                assert_eq!(after.path.lost_packets, before.path.lost_packets);
+            }
+        }
+        trigger_loss(&mut pair);
+        let after_loss = pair.client_conn_mut(c).stats();
+        assert!(
+            after_loss.path.lost_packets > before.path.lost_packets,
+            "{feedback:?}"
+        );
+        assert!(after_loss.path.congestion_events > before.path.congestion_events);
+        assert_eq!(after_loss.frame_tx.stream - before.frame_tx.stream, 1);
+
+        if feedback == Feedback::InFlight {
+            pair.client.drive_outgoing(pair.time);
+            assert_eq!(
+                pair.client_conn_mut(c).stats().frame_tx.stream - before.frame_tx.stream,
+                2
+            );
+            // Also lose the already-sent retransmission: feedback must prevent a third send.
+            pair.client.outbound.clear();
+        }
+        if matches!(feedback, Feedback::Queued | Feedback::InFlight) {
+            send_repair(&mut pair);
+            pair.client.deliver_connection_events(c);
+            assert_eq!(
+                pair.client_conn_mut(c).stats().frame_rx.repair_ack - before.frame_rx.repair_ack,
+                1
+            );
+        }
+        if feedback == Feedback::InFlight {
+            trigger_loss(&mut pair);
+            assert!(
+                pair.client_conn_mut(c).stats().path.lost_packets > after_loss.path.lost_packets
+            );
+        }
         pair.drive();
         assert_eq!(pair.server_streams(s).accept(Dir::Uni), Some(stream));
         let mut recv = pair.server_recv(s, stream);
         let mut chunks = recv.read(true).unwrap();
-        let mut received = Vec::new();
-        while let Some(chunk) = chunks.next(usize::MAX).unwrap() {
-            received.extend_from_slice(&chunk.bytes);
+        if !fin_only {
+            assert_eq!(chunks.next(usize::MAX).unwrap().unwrap().bytes, data);
         }
-        assert_eq!(received, data);
+        assert!(chunks.next(usize::MAX).unwrap().is_none());
         let _ = chunks.finalize();
+        let sender = pair.client_conn_mut(c).stats();
+        assert_eq!(sender.fec.sources_tx, 1);
+        assert_eq!(
+            sender.frame_tx.stream - before.frame_tx.stream,
+            if retransmit { 2 } else { 1 },
+            "{feedback:?}"
+        );
     }
 }
 
 #[test]
+fn fec_repair_uses_actual_packet_number_length() {
+    const MTU: u16 = 1400;
+    for (delta, repair_fits) in [(126, true), (127, false)] {
+        let mut transport = TransportConfig::default();
+        transport
+            .initial_mtu(MTU)
+            .mtu_discovery_config(None)
+            .deterministic_packet_numbers(true);
+        let mut client = client_config();
+        client.transport_config(Arc::new(transport));
+        let mut pair = Pair::default();
+        let (c, _) = pair.connect_with(client);
+        let now = pair.time;
+        let conn = pair.client_conn_mut(c);
+        conn.enable_fec_transmit(FecConfig::new(2, 1, Duration::ZERO).unwrap())
+            .unwrap();
+        // With no intervening ACK, the repair needs a two-byte packet number at delta 128.
+        conn.test_set_next_packet_number_delta(delta);
+        // Fill a packet with two DATAGRAM frames. Replace the public limit's worst-case
+        // header bounds with a one-byte packet number and two three-byte DATAGRAM headers.
+        let payload = conn.datagrams().max_size().unwrap() + Datagram::SIZE_BOUND + 3 - 6;
+        for len in [payload / 2, payload - payload / 2] {
+            conn.datagrams()
+                .send(Bytes::from(vec![0; len]), false)
+                .unwrap();
+        }
+        let mut packet = Vec::new();
+        let source = conn.poll_transmit(now, 1, &mut packet).unwrap();
+        assert_eq!(source.size, usize::from(MTU));
+        assert_eq!(conn.stats().fec.sources_tx, 1);
+        let before = conn.stats().fec;
+
+        packet.clear();
+        let next_size = conn.poll_transmit(now, 1, &mut packet).map(|tx| tx.size);
+        assert_eq!(next_size, repair_fits.then_some(usize::from(MTU)));
+        let after = conn.stats().fec;
+        assert_eq!(after.repairs_tx - before.repairs_tx, u64::from(repair_fits));
+        assert_eq!(after.evicted - before.evicted, u64::from(!repair_fits));
+    }
+}
+
+#[test]
+fn fec_timed_repair_with_padding_and_mtu_reduction() {
+    let mut transport = TransportConfig::default();
+    transport
+        .initial_mtu(1400)
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(true)
+        .pad_to_mtu(true);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (c, s) = pair.connect_with(client);
+    pair.server_conn_mut(s).arm_fec_receive(config()).unwrap();
+    let ordinary_max = pair.client_datagrams(c).max_size().unwrap();
+    let reverse_max = pair.server_datagrams(s).max_size().unwrap();
+    pair.client_datagrams(c)
+        .send(Bytes::from(vec![6; ordinary_max]), false)
+        .unwrap();
+    pair.client_conn_mut(c)
+        .enable_fec_transmit(config())
+        .unwrap();
+    let protected_max = pair.client_datagrams(c).max_size().unwrap();
+    assert_eq!(ordinary_max - protected_max, frame::SourceSymbolId::SIZE);
+    assert_eq!(pair.server_datagrams(s).max_size(), Some(reverse_max));
+    assert_matches!(
+        pair.client_datagrams(c)
+            .send(Bytes::from(vec![6; protected_max + 1]), false),
+        Err(SendDatagramError::TooLarge)
+    );
+    pair.drive();
+    assert!(pair.server_datagrams(s).recv().is_none());
+    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 0);
+
+    let short = Bytes::from_static(b"short\0");
+    pair.client_datagrams(c).send(short.clone(), false).unwrap();
+    let now = pair.time;
+    let mut packet = Vec::new();
+    let source = pair
+        .client_conn_mut(c)
+        .poll_transmit(now, 10, &mut packet)
+        .unwrap();
+    assert!(source.segment_size.is_none());
+    assert!(source.size < 1400);
+    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 1);
+    assert_eq!(
+        pair.client_conn_mut(c).poll_timeout(),
+        Some(now + Duration::from_millis(10))
+    );
+    packet.clear(); // Drop the original and drive only the FEC flush deadline.
+    pair.time = now + Duration::from_millis(10);
+    let now = pair.time;
+    pair.client_conn_mut(c).handle_timeout(now);
+    let repair = pair
+        .client_conn_mut(c)
+        .poll_transmit(now, 10, &mut packet)
+        .unwrap();
+    assert!(repair.segment_size.is_none());
+    assert_eq!(repair.size, 1400);
+    pair.server.capture_inbound_packets = true;
+    pair.server
+        .inbound
+        .push_back((now, repair.ecn, packet.as_slice().into()));
+    pair.drive_server();
+    let payload = pair.server.captured_packets.pop().unwrap();
+    let mut frames = frame::Iter::new(payload.into()).unwrap().filter_map(|f| {
+        let f = f.unwrap();
+        (!matches!(f, Frame::Padding)).then_some(f)
+    });
+    let Frame::RepairSymbol(repair) = frames.next().unwrap() else {
+        panic!("expected repair");
+    };
+    assert_eq!(repair.k_eff, 1);
+    assert!(
+        repair.data.len() < 32,
+        "padding must not increase the parity width"
+    );
+    assert!(frames.next().is_none());
+    assert_eq!(pair.server_datagrams(s).recv().unwrap(), short);
+    assert_eq!(pair.server_conn_mut(s).stats().fec.recovered, 1);
+    pair.drive();
+
+    // A repair for a wide source no longer fits after a path MTU reduction.
+    let wide = Bytes::from(vec![7; 1250]);
+    pair.client_datagrams(c).send(wide.clone(), false).unwrap();
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(pair.server_datagrams(s).recv().unwrap(), wide);
+    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 2);
+    pair.client_conn_mut(c).test_set_path_mtu(1200);
+    let max = pair.client_datagrams(c).max_size().unwrap();
+    assert_eq!(max, protected_max - 200);
+    let protected = Bytes::from(vec![8; max]);
+    pair.client_datagrams(c)
+        .send(protected.clone(), false)
+        .unwrap();
+    pair.time += Duration::from_millis(10);
+    let now = pair.time;
+    pair.client_conn_mut(c).handle_timeout(now);
+    pair.drive_client();
+    pair.drive_server();
+    assert_eq!(pair.server_datagrams(s).recv().unwrap(), protected);
+    let stats = pair.client_conn_mut(c).stats();
+    assert_eq!(stats.fec.sources_tx, 3);
+    assert_eq!(stats.fec.repairs_tx, 1);
+    assert!(stats.fec.evicted > 0);
+}
+
+#[test]
+fn fec_initial_config_recovers_with_different_parameters_in_each_direction() {
+    let timeout = Duration::from_millis(10);
+    let client_to_server = FecConfig::new(2, 1, Duration::ZERO).unwrap();
+    let server_to_client = FecConfig::new(8, 3, timeout).unwrap();
+    let mut client = client_config();
+    let mut server = server_config();
+    let mut client_transport = TransportConfig::default();
+    let client_capture = capture_fec(&mut client_transport);
+    let mut server_transport = TransportConfig::default();
+    let server_capture = capture_fec(&mut server_transport);
+    client
+        .transport_config(Arc::new(client_transport))
+        .initial_fec_transmit(Some(client_to_server))
+        .initial_fec_receive(Some(server_to_client));
+    server
+        .transport_config(Arc::new(server_transport))
+        .initial_fec_transmit(Some(server_to_client))
+        .initial_fec_receive(Some(client_to_server));
+    let mut pair = Pair::new(Default::default(), server);
+    let (c, s) = pair.connect_with(client);
+
+    let client_data = Bytes::from_static(b"client 1-RTT");
+    let server_data = Bytes::from_static(b"server 1-RTT");
+    pair.client_datagrams(c)
+        .send(client_data.clone(), false)
+        .unwrap();
+    pair.server_datagrams(s)
+        .send(server_data.clone(), false)
+        .unwrap();
+
+    let is_source = |capture: &FecCapture, packet: &BytesMut| {
+        capture
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(bytes, source, _)| *source && bytes.as_ref() == packet.as_ref())
+    };
+    pair.drive_client();
+    pair.server
+        .inbound
+        .retain(|(_, _, packet)| !is_source(&client_capture, packet));
+    pair.drive_server();
+    pair.client
+        .inbound
+        .retain(|(_, _, packet)| !is_source(&server_capture, packet));
+    assert_eq!(pair.server_datagrams(s).recv(), Some(client_data));
+    assert_eq!(pair.client_datagrams(c).recv(), None);
+    assert_eq!(pair.server_conn_mut(s).stats().fec.repairs_tx, 0);
+
+    pair.time += timeout;
+    let now = pair.time;
+    pair.server_conn_mut(s).handle_timeout(now);
+    pair.drive();
+    assert_eq!(pair.client_datagrams(c).recv(), Some(server_data));
+    let client = pair.client_conn_mut(c).stats().fec;
+    let server = pair.server_conn_mut(s).stats().fec;
+    assert_eq!(
+        (client.sources_tx, client.sources_rx, client.recovered),
+        (1, 0, 1)
+    );
+    assert_eq!(
+        (server.sources_tx, server.sources_rx, server.recovered),
+        (1, 0, 1)
+    );
+    assert_eq!((client.repairs_tx, server.repairs_tx), (1, 2));
+    assert_eq!((client.repairs_rx, server.repairs_rx), (2, 1));
+}
+
+#[test]
+fn fec_initial_config_skips_0rtt() {
+    let fec = FecConfig::new(2, 1, Duration::ZERO).unwrap();
+    let mut client = client_config();
+    let mut server = server_config();
+    client.initial_fec(Some(fec));
+    server.initial_fec(Some(fec));
+    let mut pair = Pair::new(Default::default(), server);
+    let (c, _) = pair.connect_with(client.clone());
+    let now = pair.time;
+    pair.client_conn_mut(c)
+        .close(now, 0u32.into(), Bytes::new());
+    pair.drive();
+
+    let c = pair.begin_connect(client);
+    assert!(pair.client_conn_mut(c).has_0rtt());
+    let early = Bytes::from_static(b"early data");
+    pair.client_datagrams(c).send(early.clone(), false).unwrap();
+    pair.drive();
+    let s = pair.server.assert_accept();
+    assert!(pair.client_conn_mut(c).accepted_0rtt());
+    assert_eq!(pair.server_datagrams(s).recv(), Some(early));
+    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 0);
+    assert_eq!(pair.server_conn_mut(s).stats().fec.sources_rx, 0);
+
+    let data = Bytes::from_static(b"resumed 1-RTT");
+    pair.client_datagrams(c).send(data.clone(), false).unwrap();
+    pair.drive();
+    assert_eq!(pair.server_datagrams(s).recv(), Some(data));
+    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 1);
+    assert_eq!(pair.server_conn_mut(s).stats().fec.sources_rx, 1);
+}
+
+#[test]
+fn fec_activation_is_not_resumed_in_0rtt_or_1rtt() {
+    let mut pair = Pair::default();
+    let client = client_config();
+    let (c, s) = pair.connect_with(client.clone());
+    pair.server_conn_mut(s).arm_fec_receive(config()).unwrap();
+    pair.client_conn_mut(c)
+        .enable_fec_transmit(config())
+        .unwrap();
+    let now = pair.time;
+    pair.client_conn_mut(c)
+        .close(now, 0u32.into(), Bytes::new());
+    pair.drive();
+
+    let c = pair.begin_connect(client);
+    assert!(pair.client_conn_mut(c).has_0rtt());
+    assert_eq!(
+        pair.client_conn_mut(c).arm_fec_receive(config()),
+        Err(FecError::NotEstablished)
+    );
+    assert_eq!(
+        pair.client_conn_mut(c).enable_fec_transmit(config()),
+        Err(FecError::NotEstablished)
+    );
+    let data = Bytes::from_static(b"early data");
+    pair.client_datagrams(c).send(data.clone(), false).unwrap();
+    pair.drive();
+    let s = pair.server.assert_accept();
+    assert!(pair.client_conn_mut(c).accepted_0rtt());
+    assert_eq!(pair.server_datagrams(s).recv().unwrap(), data);
+    let data = Bytes::from_static(b"resumed 1-RTT");
+    pair.client_datagrams(c).send(data.clone(), false).unwrap();
+    pair.drive();
+    assert_eq!(pair.server_datagrams(s).recv().unwrap(), data);
+    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 0);
+    assert_eq!(pair.server_conn_mut(s).stats().fec.sources_rx, 0);
+}
+
+#[test]
 fn fec_recovered_validation_and_no_control_replay() {
-    let _guard = subscribe();
     let mut pair = Pair::default();
     let (_, s) = pair.connect();
     let conn = pair.server_conn_mut(s);
     let before = conn.stats();
-    // ACK of a never-sent packet and path/crypto controls must have no effects.
+    // ACK of a never-sent packet and path/crypto controls are never replayed.
     let controls =
         Bytes::from_static(&[2, 63, 0, 0, 0, 0x1a, 0, 0, 0, 0, 0, 0, 0, 0, 6, 0, 1, 255]);
     conn.test_recovered_payload(controls).unwrap();
-    assert_eq!(conn.stats().udp_rx.datagrams, before.udp_rx.datagrams);
     assert_eq!(conn.stats().path.rtt, before.path.rtt);
     assert_eq!(conn.stats().path.cwnd, before.path.cwnd);
-    // Explicit-length STREAM with FIN, followed by recovered PADDING.
+    assert!(frame::validate_recovered(Bytes::from_static(b"\x30a\0")).is_err());
+    assert!(frame::validate_recovered(Bytes::from_static(b"\x31\x01a\0")).is_ok());
     conn.test_recovered_payload(Bytes::from_static(&[0x0b, 2, 3, b'a', b'b', b'c', 0, 0]))
         .unwrap();
     assert_eq!(
@@ -511,19 +585,37 @@ fn fec_recovered_validation_and_no_control_replay() {
             .code,
         TransportErrorCode::FINAL_SIZE_ERROR
     );
-    // A new stream cannot exceed the negotiated stream receive window.
-    let mut payload = Vec::new();
-    frame::StreamMeta {
-        id: StreamId::new(Side::Client, Dir::Uni, 1),
-        offsets: (1 << 40)..((1 << 40) + 1),
-        fin: false,
-    }
-    .encode(true, &mut payload);
-    payload.push(1);
-    assert_eq!(
-        conn.test_recovered_payload(payload.into())
-            .unwrap_err()
-            .code,
-        TransportErrorCode::FLOW_CONTROL_ERROR
-    );
+}
+
+#[test]
+fn fec_jls_authenticated_activation() {
+    let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
+    let mut tls =
+        QuicServerConfig::inner(vec![CERTIFIED_KEY.cert.der().clone()], key.into()).unwrap();
+    tls.jls_config =
+        rustls::jls::JlsServerConfig::new("fec-test".into(), "fec-key".into(), None, None).into();
+    let server = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls).unwrap()));
+    let mut roots = RootCertStore::empty();
+    roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.jls_config = rustls::jls::JlsClientConfig::new("fec-test", "fec-key");
+    let client = ClientConfig::new(Arc::new(
+        crypto::rustls::QuicClientConfig::try_from(tls).unwrap(),
+    ));
+    let mut pair = Pair::new(Default::default(), server);
+    let (c, s) = pair.connect_with(client);
+    pair.server_conn_mut(s).arm_fec_receive(config()).unwrap();
+    pair.client_conn_mut(c)
+        .enable_fec_transmit(config())
+        .unwrap();
+    pair.client_datagrams(c)
+        .send(Bytes::from_static(b"JLS"), false)
+        .unwrap();
+    pair.drive();
+    assert_eq!(pair.server_datagrams(s).recv().unwrap(), &b"JLS"[..]);
+    assert_eq!(pair.client_conn_mut(c).stats().fec.repairs_tx, 1);
 }

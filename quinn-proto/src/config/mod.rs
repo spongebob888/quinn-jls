@@ -18,10 +18,11 @@ use crate::NoneTokenLog;
 #[cfg(any(feature = "rustls-aws-lc-rs", feature = "rustls-ring"))]
 use crate::crypto::rustls::{QuicServerConfig, configured_provider};
 use crate::{
-    DEFAULT_SUPPORTED_VERSIONS, Duration, MAX_CID_SIZE, RandomConnectionIdGenerator, SystemTime,
-    TokenLog, TokenMemoryCache, TokenStore, VarInt, VarIntBoundsExceeded,
+    DEFAULT_SUPPORTED_VERSIONS, Duration, FecConfig, MAX_CID_SIZE, RandomConnectionIdGenerator,
+    SystemTime, TokenLog, TokenMemoryCache, TokenStore, VarInt, VarIntBoundsExceeded,
     cid_generator::{ConnectionIdGenerator, HashedConnectionIdGenerator},
     crypto::{self, HandshakeTokenKey, HmacKey},
+    fec::DirectionalConfig,
     shared::ConnectionId,
 };
 
@@ -198,6 +199,8 @@ pub struct ServerConfig {
     /// Transport configuration to use for incoming connections
     pub transport: Arc<TransportConfig>,
 
+    pub(crate) initial_fec: DirectionalConfig,
+
     /// TLS configuration used for incoming connections
     ///
     /// Must be set to use TLS 1.3 only.
@@ -236,6 +239,7 @@ impl ServerConfig {
     ) -> Self {
         Self {
             transport: Arc::new(TransportConfig::default()),
+            initial_fec: DirectionalConfig::default(),
             crypto,
 
             token_key,
@@ -259,6 +263,34 @@ impl ServerConfig {
     /// Set a custom [`TransportConfig`]
     pub fn transport_config(&mut self, transport: Arc<TransportConfig>) -> &mut Self {
         self.transport = transport;
+        self
+    }
+
+    /// Set the same initial ShadowQUIC FEC configuration for both directions.
+    ///
+    /// See [`Self::initial_fec_transmit`] and [`Self::initial_fec_receive`] for activation
+    /// requirements and how to configure the directions separately.
+    pub fn initial_fec(&mut self, config: Option<FecConfig>) -> &mut Self {
+        self.initial_fec_transmit(config)
+            .initial_fec_receive(config)
+    }
+
+    /// Automatically enable ShadowQUIC FEC transmission once 1-RTT is established and, if
+    /// enabled, JLS authentication has succeeded. Defaults to `None`.
+    ///
+    /// This is not negotiated. The peer must be preconfigured to receive using the same
+    /// parameters; otherwise it may close the connection on receiving FEC frames.
+    pub fn initial_fec_transmit(&mut self, config: Option<FecConfig>) -> &mut Self {
+        self.initial_fec.tx = config;
+        self
+    }
+
+    /// Automatically arm ShadowQUIC FEC reception once 1-RTT is established and, if enabled,
+    /// JLS authentication has succeeded. Defaults to `None`.
+    ///
+    /// This is not negotiated. The peer must use the same parameters when transmitting FEC.
+    pub fn initial_fec_receive(&mut self, config: Option<FecConfig>) -> &mut Self {
+        self.initial_fec.rx = config;
         self
     }
 
@@ -409,6 +441,7 @@ impl fmt::Debug for ServerConfig {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("ServerConfig")
             .field("transport", &self.transport)
+            .field("initial_fec", &self.initial_fec)
             // crypto not debug
             // token not debug
             .field("retry_token_lifetime", &self.retry_token_lifetime)
@@ -550,6 +583,8 @@ pub struct ClientConfig {
     /// Transport configuration to use
     pub(crate) transport: Arc<TransportConfig>,
 
+    pub(crate) initial_fec: DirectionalConfig,
+
     /// Cryptographic configuration to use
     pub(crate) crypto: Arc<dyn crypto::ClientConfig>,
 
@@ -568,6 +603,7 @@ impl ClientConfig {
     pub fn new(crypto: Arc<dyn crypto::ClientConfig>) -> Self {
         Self {
             transport: Default::default(),
+            initial_fec: DirectionalConfig::default(),
             crypto,
             token_store: Arc::new(TokenMemoryCache::default()),
             initial_dst_cid_provider: Arc::new(|| {
@@ -596,6 +632,34 @@ impl ClientConfig {
     /// Set a custom [`TransportConfig`]
     pub fn transport_config(&mut self, transport: Arc<TransportConfig>) -> &mut Self {
         self.transport = transport;
+        self
+    }
+
+    /// Set the same initial ShadowQUIC FEC configuration for both directions.
+    ///
+    /// See [`Self::initial_fec_transmit`] and [`Self::initial_fec_receive`] for activation
+    /// requirements and how to configure the directions separately.
+    pub fn initial_fec(&mut self, config: Option<FecConfig>) -> &mut Self {
+        self.initial_fec_transmit(config)
+            .initial_fec_receive(config)
+    }
+
+    /// Automatically enable ShadowQUIC FEC transmission once 1-RTT is established and, if
+    /// enabled, JLS authentication has succeeded. Defaults to `None`.
+    ///
+    /// This is not negotiated. The peer must be preconfigured to receive using the same
+    /// parameters; otherwise it may close the connection on receiving FEC frames.
+    pub fn initial_fec_transmit(&mut self, config: Option<FecConfig>) -> &mut Self {
+        self.initial_fec.tx = config;
+        self
+    }
+
+    /// Automatically arm ShadowQUIC FEC reception once 1-RTT is established and, if enabled,
+    /// JLS authentication has succeeded. Defaults to `None`.
+    ///
+    /// This is not negotiated. The peer must use the same parameters when transmitting FEC.
+    pub fn initial_fec_receive(&mut self, config: Option<FecConfig>) -> &mut Self {
+        self.initial_fec.rx = config;
         self
     }
 
@@ -638,6 +702,7 @@ impl fmt::Debug for ClientConfig {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt.debug_struct("ClientConfig")
             .field("transport", &self.transport)
+            .field("initial_fec", &self.initial_fec)
             // crypto not debug
             // token_store not debug
             .field("version", &self.version)

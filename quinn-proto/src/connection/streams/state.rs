@@ -623,7 +623,7 @@ impl StreamsState {
         fair: bool,
         fec: bool,
     ) -> (StreamMetaVec, bool) {
-        let mut retransmitted = false;
+        let mut has_new_data = false;
         let mut stream_frames = StreamMetaVec::new();
         while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
             if max_buf_size
@@ -649,7 +649,7 @@ impl StreamsState {
             // Reset streams aren't removed from the pending list and still exist while the peer
             // hasn't acknowledged the reset, but should not generate STREAM frames, so we need to
             // check for them explicitly.
-            if stream.is_reset() {
+            if stream.is_reset() || !stream.is_pending() {
                 continue;
             }
 
@@ -658,14 +658,21 @@ impl StreamsState {
             let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
             let (offsets, encode_length) = if fec {
                 let (offsets, old) = stream.pending.poll_transmit_fec(max_buf_size);
-                retransmitted |= old || offsets.is_empty();
+                has_new_data |= !old && !offsets.is_empty();
                 (offsets, true)
             } else {
                 stream.pending.poll_transmit(max_buf_size)
             };
             let fin = offsets.end == stream.pending.offset()
-                && matches!(stream.state, SendState::DataSent { .. });
+                && matches!(
+                    stream.state,
+                    SendState::DataSent {
+                        finish_acked: false
+                    }
+                );
             if fin {
+                has_new_data |= !stream.fin_sent;
+                stream.fin_sent = true;
                 stream.fin_pending = false;
             }
 
@@ -697,7 +704,7 @@ impl StreamsState {
             stream_frames.push(meta);
         }
 
-        (stream_frames, retransmitted)
+        (stream_frames, has_new_data)
     }
 
     pub(crate) fn received_ack_of(&mut self, frame: frame::StreamMeta) {
@@ -720,8 +727,12 @@ impl StreamsState {
         }
         let id = frame.id;
         let buffered = stream.pending.buffered();
+        let was_pending = stream.is_pending();
         let finished = stream.ack(frame);
         self.buffered_data -= buffered - stream.pending.buffered();
+        if was_pending && !stream.is_pending() {
+            self.pending.remove(id);
+        }
         if !finished {
             // The stream is unfinished or may still need retransmits
             return;
@@ -740,11 +751,18 @@ impl StreamsState {
         if stream.is_reset() {
             return;
         }
-        if !stream.is_pending() {
+        let was_pending = stream.is_pending();
+        stream.fin_pending |= frame.fin
+            && matches!(
+                stream.state,
+                SendState::DataSent {
+                    finish_acked: false
+                }
+            );
+        stream.pending.retransmit(frame.offsets);
+        if !was_pending && stream.is_pending() {
             self.pending.push_pending(frame.id, stream.priority);
         }
-        stream.fin_pending |= frame.fin;
-        stream.pending.retransmit(frame.offsets);
     }
 
     pub(crate) fn retransmit_all_for_0rtt(&mut self) {
@@ -762,6 +780,7 @@ impl StreamsState {
                 if !stream.is_pending() {
                     self.pending.push_pending(id, stream.priority);
                 }
+                stream.fin_sent = false;
                 stream.pending.retransmit_all_for_0rtt();
             }
         }

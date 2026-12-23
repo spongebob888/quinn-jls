@@ -32,8 +32,6 @@ impl From<Side> for rustls::Side {
     }
 }
 
-mod fec;
-
 /// A rustls TLS session
 pub struct TlsSession {
     version: Version,
@@ -555,10 +553,6 @@ impl TryFrom<Arc<rustls::ServerConfig>> for QuicServerConfig {
 }
 
 impl crypto::ServerConfig for QuicServerConfig {
-    fn supports_fec_selection(&self) -> bool {
-        true
-    }
-
     fn start_session(
         self: Arc<Self>,
         version: u32,
@@ -566,9 +560,6 @@ impl crypto::ServerConfig for QuicServerConfig {
     ) -> Box<dyn crypto::Session> {
         // Safe: `start_session()` is never called if `initial_keys()` rejected `version`
         let version = interpret_version(version).unwrap();
-        if params.fec_encode.is_some() || params.fec_decode.is_some() {
-            return Box::new(fec::DeferredSession::new(self, version, *params));
-        }
         Box::new(TlsSession {
             version,
             got_handshake_data: false,

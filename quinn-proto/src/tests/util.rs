@@ -427,6 +427,20 @@ impl TestEndpoint {
         }
     }
 
+    pub(super) fn discard_connection_events(&mut self, ch: ConnectionHandle) {
+        self.conn_events.remove(&ch);
+    }
+
+    /// Dispatch received packets without polling transmit or firing timers.
+    pub(super) fn deliver_connection_events(&mut self, ch: ConnectionHandle) {
+        if let Some(events) = self.conn_events.remove(&ch) {
+            let conn = self.connections.get_mut(&ch).unwrap();
+            for event in events {
+                conn.handle_event(event);
+            }
+        }
+    }
+
     pub(super) fn drive_outgoing(&mut self, now: Instant) {
         let buffer_size = self.endpoint.config().get_max_udp_payload_size() as usize;
         let mut buf = Vec::with_capacity(buffer_size);

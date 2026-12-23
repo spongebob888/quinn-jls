@@ -368,7 +368,6 @@ impl<'a> SendStream<'a> {
 
         if chunk.is_empty() {
             return;
-        
         }
         let max_send_data = self.state.max_send_data(self.id);
         let stream = self
@@ -537,6 +536,13 @@ impl PendingStreamsQueue {
     fn clear(&mut self) {
         self.next = None;
         self.streams.clear();
+    }
+
+    fn remove(&mut self, id: StreamId) {
+        if self.next.as_ref().is_some_and(|stream| stream.id == id) {
+            self.next = None;
+        }
+        self.streams.retain(|stream| stream.id != id);
     }
 
     fn iter(&self) -> impl Iterator<Item = &PendingStream> {

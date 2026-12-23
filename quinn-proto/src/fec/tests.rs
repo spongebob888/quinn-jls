@@ -1,303 +1,267 @@
 use super::*;
+use crate::{Dir, Duration, Side, StreamId};
 
-fn state(scheme: FecScheme) -> State {
-    let mut config = FecConfig::default();
-    config
-        .source_symbols(4)
-        .encoder_schemes(&[scheme])
-        .decoder_schemes(&[scheme]);
-    let mut state = State::new(config);
-    let mut peer = TransportParameters::default();
-    peer.fec_encode = Some(config::Schemes::new(&[scheme]));
-    peer.fec_decode = peer.fec_encode;
-    peer.fec_sources = Some(4u32.into());
-    state.negotiate(false, &peer, None).unwrap();
-    state.reset_work();
-    state
+fn state(n: u8, k: u8, ms: u64) -> State {
+    let config = FecConfig::new(n, k, Duration::from_millis(ms)).unwrap();
+    State::new(DirectionalConfig {
+        tx: Some(config),
+        rx: Some(config),
+    })
 }
 
 #[test]
-fn loss_reordering_and_late_originals() {
+fn shortened_timer_and_punctured_recovery() {
     let now = Instant::now();
-    for scheme in [FecScheme::Xor, FecScheme::ReedSolomon] {
-        let mut send = state(scheme);
-        let mut recv = state(scheme);
-        let inputs: Vec<_> = (0..4).map(|i| Bytes::from(vec![i as u8; 15 + i])).collect();
-        let ids: Vec<_> = inputs
-            .iter()
-            .map(|p| send.protect(now, p).unwrap())
-            .collect();
-        let mut repairs = Vec::new();
-        while let Some(r) = send.pop_repair(1500) {
-            repairs.push(r);
-        }
-        // Repairs arrive before sources; two independent equations recover two RS erasures.
-        for r in repairs {
-            assert!(recv.repair(now, r).unwrap().is_empty());
-        }
-        let missing = if scheme == FecScheme::Xor { 1 } else { 2 };
-        let mut recovered = Vec::new();
-        for i in missing..4 {
-            recovered.extend(recv.source(now, ids[i], inputs[i].clone()).unwrap().1);
-        }
-        assert_eq!(recovered.len(), missing);
-        for (i, payload) in recovered.iter().enumerate() {
-            assert_eq!(&payload[..inputs[i].len()], &inputs[i]);
-            assert!(payload[inputs[i].len()..].iter().all(|&b| b == 0));
-        }
-        for i in 0..4 {
-            assert!(recv.source(now, ids[i], inputs[i].clone()).unwrap().0);
-        }
-        assert!(recv.receive.is_empty());
-        assert_eq!(recv.stats.recovered, missing as u64);
-    }
-}
+    let mut tx = state(8, 4, 10);
+    let input = [Bytes::from_static(b"ab\0"), Bytes::from_static(b"z")];
+    let first = tx.protect(now, &input[0], &[]).unwrap();
+    tx.protect(now, &input[1], &[]).unwrap();
+    assert!(!tx.has_repair(1200));
+    tx.expire(now + Duration::from_millis(10));
+    let p = tx.pop_repair(1200, 0).unwrap();
+    assert_eq!((p.block, p.k_eff, p.index), (first.block, 2, 4));
+    assert_eq!(p.data.as_ref(), &[b'a' ^ b'z', b'b', 0]);
+    assert_eq!(tx.pop_repair(1200, 0).unwrap().index, 5);
+    assert!(!tx.has_repair(1200));
 
-#[test]
-fn expiry_eviction_and_rank_failure() {
-    let now = Instant::now();
-    let mut recv = state(FecScheme::ReedSolomon);
-    recv.config.max_blocks = 1;
-    let id = SourceSymbolId {
-        flow: 0,
-        payload: 0,
+    let mut rx = state(8, 4, 10);
+    let repair = |index| RepairSymbol {
+        index,
+        data: codec::encode(4, index, &input, 3),
+        ..p.clone()
     };
-    recv.source(now, id, Bytes::from_static(b"abc")).unwrap();
-    recv.source(
-        now,
-        SourceSymbolId { payload: 256, ..id },
-        Bytes::from_static(b"abc"),
-    )
-    .unwrap();
-    assert_eq!(recv.receive.len(), 1);
-    assert_eq!(recv.stats.evicted, 1);
-    // Retiring a failed block does not suppress an original never previously delivered.
-    assert!(
-        !recv
-            .source(
-                now,
-                SourceSymbolId { payload: 1, ..id },
-                Bytes::from_static(b"abc")
-            )
-            .unwrap()
-            .0
+    assert!(rx.repair(now, 6, repair(7)).unwrap().is_none());
+    assert!(rx.repair(now, 6, repair(7)).unwrap().is_none());
+    let output = rx.repair(now, 5, repair(6)).unwrap().unwrap();
+    rx.queue_ack(now, output.block);
+    assert_eq!(rx.pop_ack(), Some(first.block));
+    assert_eq!(
+        output.payloads,
+        [input[0].clone(), Bytes::from_static(b"z\0\0")]
     );
-    assert!(
-        recv.source(
+    rx.expire(now + Duration::from_secs(10));
+    assert!(rx.source(now, 3, first, input[0].clone()).unwrap().0);
+    rx.prune_recovered(5);
+    assert!(rx.recovered.is_empty());
+    assert!(rx.repair(now, 7, repair(7)).unwrap().is_none());
+}
+
+#[test]
+fn normalized_cauchy_vectors_and_limits() {
+    use hex_literal::hex;
+    // Independent ShadowQUIC normalized Cauchy field arithmetic, with K=4 and row=5.
+    let basis: Vec<_> = (0..4)
+        .map(|i| {
+            let mut s = vec![0; 4];
+            s[i] = 1;
+            s.into()
+        })
+        .collect();
+    assert_eq!(codec::encode(4, 4, &basis, 4).as_ref(), &[1; 4]);
+    assert_eq!(
+        codec::encode(4, 5, &basis, 4).as_ref(),
+        &hex!("a6 46 bb 7b")
+    );
+    assert!(FecConfig::new(255, 254, Duration::ZERO).is_ok());
+    assert!(FecConfig::new(0, 0, Duration::ZERO).is_err());
+    let now = Instant::now();
+    let mut tx = state(255, 254, 10);
+    for i in 0..254 {
+        assert_eq!(tx.protect(now, &[1], &[]).unwrap().index, i);
+    }
+    assert_eq!(tx.pop_repair(1200, 0).unwrap().index, 254);
+    tx.next_block = MAX_FEC_BLOCK;
+    for _ in 0..254 {
+        assert_eq!(tx.protect(now, &[1], &[]).unwrap().block, MAX_FEC_BLOCK);
+    }
+    assert_eq!(tx.pop_repair(1200, 0).unwrap().block, MAX_FEC_BLOCK);
+    assert_eq!(tx.protect(now, &[1], &[]).unwrap().block, 0);
+}
+
+#[test]
+fn malformed_bounds_and_eviction() {
+    let now = Instant::now();
+    let mut rx = state(8, 4, 10);
+    let repair = |k_eff, index, block| RepairSymbol {
+        k_eff,
+        index,
+        block,
+        data: Bytes::from_static(b"a"),
+    };
+    assert!(rx.repair(now, 5, repair(0, 4, 0)).is_err());
+    assert!(rx.repair(now, 5, repair(1, 3, 0)).is_err());
+    assert!(rx.repair(now, 5, repair(1, 8, 0)).is_err());
+    assert!(rx.repair(now, 5, repair(3, 4, 0)).unwrap().is_none());
+    assert!(rx.repair(now, 6, repair(2, 5, 0)).is_err());
+    for block in 1..(MAX_METADATA + MAX_BLOCKS + 5) as u64 {
+        rx.source(
             now,
-            SourceSymbolId { payload: 1, ..id },
-            Bytes::from_static(b"abc")
+            3,
+            SourceSymbolId { block, index: 0 },
+            Bytes::from_static(b"a"),
+        )
+        .unwrap();
+    }
+    assert!(rx.receive.len() <= MAX_BLOCKS);
+    assert!(rx.retired.len() <= MAX_METADATA);
+    rx.expire(now + Duration::from_secs(2));
+    assert!(rx.receive.is_empty());
+}
+
+#[test]
+fn marker_budget_skips_recovery_instead_of_risking_duplicate_delivery() {
+    let now = Instant::now();
+    let mut rx = state(2, 1, 10);
+    let repair = |block| RepairSymbol {
+        k_eff: 1,
+        block,
+        index: 1,
+        data: Bytes::from_static(b"a"),
+    };
+    for block in 0..MAX_METADATA as u64 {
+        assert!(rx.repair(now, block + 1, repair(block)).unwrap().is_some());
+    }
+    let block = MAX_METADATA as u64;
+    assert!(rx.repair(now, block + 1, repair(block)).unwrap().is_none());
+    assert_eq!(rx.recovered.len(), MAX_METADATA);
+    assert!(
+        !rx.source(
+            now,
+            block,
+            SourceSymbolId { index: 0, block },
+            Bytes::from_static(b"a")
         )
         .unwrap()
         .0
     );
-    recv.expire(now + crate::Duration::from_secs(2));
-    assert!(recv.receive.is_empty());
-    assert_eq!(recv.stats.failed_blocks, 2);
-    let mut recv = state(FecScheme::ReedSolomon);
-    for index in 0..4 {
-        let r = RepairSymbol {
-            flow: 0,
-            block: 0,
-            index,
-            key: Bytes::from_static(&[1, 1, 1, 1]),
-            data: Bytes::from_static(b"abc"),
-        };
-        assert!(recv.repair(now, r).unwrap().is_empty());
-    }
-    assert_eq!(recv.stats.recovered, 0);
-    recv.reset_work();
-    recv.source(now, id, Bytes::from_static(b"abc")).unwrap();
-    assert!(recv.source(now, id, Bytes::from_static(b"bad")).is_err());
+    rx.prune_recovered(block + 1);
+    assert!(rx.recovered.is_empty());
+    // A previously skipped block stays retired even after there is room for new markers.
+    assert!(rx.repair(now, block + 2, repair(block)).unwrap().is_none());
+    assert!(
+        rx.repair(now, block + 3, repair(block + 1))
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]
-fn memory_work_and_sender_expiry() {
+fn wrapped_block_feedback_ignores_earlier_generation() {
     let now = Instant::now();
-    for scheme in [FecScheme::Xor, FecScheme::ReedSolomon] {
-        let mut send = state(scheme);
-        send.config.max_bytes = 4096;
-        for _ in 0..3 {
-            send.protect(now, b"incomplete").unwrap();
-        }
-        send.expire(now + crate::Duration::from_secs(2));
-        assert!(send.pending.is_empty());
-        assert_eq!(send.send_sources.capacity(), 0);
-        assert_eq!(send.next_block, 1);
-        assert_eq!(send.deadline(), None);
-        for _ in 0..4 {
-            send.protect(now, b"full").unwrap();
-        }
-        assert!(send.bytes() <= send.config.max_bytes);
-        let mut recv = state(scheme);
-        recv.work = 0;
-        for index in 1..4 {
-            recv.source(
-                now,
-                SourceSymbolId {
-                    flow: 0,
-                    payload: 256 + index,
-                },
-                Bytes::from_static(b"full"),
-            )
-            .unwrap();
-        }
-        while let Some(repair) = send.pop_repair(1500) {
-            recv.repair(now, repair).unwrap();
-        }
-        assert_eq!(recv.stats.recovered, 0);
-        assert!(recv.receive.is_empty());
-        assert_eq!(recv.stats.failed_blocks, 1);
-        assert_eq!(send.pending.capacity(), 0);
-        let mut recv = state(scheme);
-        recv.config.max_bytes = 2048;
-        for block in 0..1000 {
-            recv.source(
-                now,
-                SourceSymbolId {
-                    flow: block % 8,
-                    payload: block << 8,
-                },
-                Bytes::from_static(b"bounded"),
-            )
-            .unwrap();
-            assert!(recv.bytes() <= recv.config.max_bytes);
-            assert!(recv.blocks() <= recv.config.max_blocks);
-        }
-        recv.expire(now + crate::Duration::from_secs(2));
-        assert!(recv.bytes() <= recv.config.max_bytes);
-    }
-    let mut config = FecConfig::default();
-    config.max_buffer_bytes(1);
-    let mut recv = State::new(config);
-    let mut peer = TransportParameters::default();
-    peer.fec_decode = Some(config::Schemes::new(&[FecScheme::ReedSolomon]));
-    recv.negotiate(false, &peer, None).unwrap();
-    assert!(recv.encoder.is_none());
-    assert_eq!(recv.bytes(), 0);
-}
-
-#[test]
-fn xor_maximum_block_recovers_with_bounded_work() {
-    let now = Instant::now();
-    let mut config = FecConfig::default();
-    config
-        .encoder_schemes(&[FecScheme::Xor])
-        .decoder_schemes(&[FecScheme::Xor])
-        .source_symbols(256);
-    let mut peer = TransportParameters::default();
-    peer.fec_encode = Some(config::Schemes::new(&[FecScheme::Xor]));
-    peer.fec_decode = peer.fec_encode;
-    peer.fec_sources = Some(256u32.into());
-    let mut send = State::new(config.clone());
-    let mut recv = State::new(config);
-    send.negotiate(false, &peer, None).unwrap();
-    recv.negotiate(false, &peer, None).unwrap();
-    send.reset_work();
-    recv.reset_work();
-    for index in 0..256 {
-        let data = Bytes::from(vec![index as u8; 32]);
-        let id = send.protect(now, &data).unwrap();
-        if index != 127 {
-            assert!(recv.source(now, id, data).unwrap().1.is_empty());
-        }
-    }
-    let repaired = recv.repair(now, send.pop_repair(1500).unwrap()).unwrap();
-    assert_eq!(repaired, vec![Bytes::from(vec![127; 32])]);
-    assert_eq!(recv.stats.recovered, 1);
-}
-
-#[test]
-fn repair_conflicts_lengths_and_retirement() {
-    let now = Instant::now();
-    let mut recv = state(FecScheme::ReedSolomon);
-    let repair = RepairSymbol {
-        flow: 0,
-        block: 0,
-        index: 0,
-        key: Bytes::from_static(&[27, 28, 18, 20]),
-        data: Bytes::from_static(b"abc"),
+    let mut tx = state(3, 1, 0);
+    let mut stream = StreamMeta {
+        id: StreamId::new(Side::Client, Dir::Uni, 0),
+        offsets: 0..1,
+        fin: false,
     };
-    assert!(recv.repair(now, repair.clone()).unwrap().is_empty());
-    assert!(recv.repair(now, repair.clone()).unwrap().is_empty());
-    let mut conflicting = repair.clone();
-    conflicting.data = Bytes::from_static(b"def");
-    assert!(recv.repair(now, conflicting).is_err());
-    let mut wrong_length = repair.clone();
-    wrong_length.index = 1;
-    wrong_length.data = Bytes::from_static(b"abcd");
-    assert!(recv.repair(now, wrong_length).is_err());
-    assert!(
-        recv.source(
-            now,
-            SourceSymbolId {
-                flow: 0,
-                payload: 0
-            },
-            Bytes::from_static(b"abcd")
-        )
-        .is_err()
-    );
-    let mut overflow = repair.clone();
-    overflow.block = (VarInt::MAX.0 >> 8) + 1;
-    assert!(recv.repair(now, overflow).is_err());
-    recv.expire(now + crate::Duration::from_secs(2));
-    assert!(recv.repair(now, repair).unwrap().is_empty());
-    assert!(recv.receive.is_empty());
+    assert_eq!(tx.protect(now, b"a", &[stream.clone()]).unwrap().block, 0);
+    tx.pop_repair(1200, 0).unwrap();
+
+    // Skip the intervening blocks but keep the old ledger entry as a stress case.
+    tx.next_block = MAX_FEC_BLOCK;
+    tx.expire(now);
+    assert!(!tx.has_repair(1200));
+    stream.offsets = 1..2;
+    let last = tx.protect(now, b"b", &[stream.clone()]).unwrap();
+    assert_eq!(last.block, MAX_FEC_BLOCK);
+    for _ in 0..2 {
+        assert_eq!(tx.pop_repair(1200, 9).unwrap().block, last.block);
+    }
+
+    stream.offsets = 2..3;
+    let wrapped = tx.protect(now, b"c", &[stream]).unwrap();
+    assert_eq!(wrapped.block, 0);
+    assert!(tx.ack(now, 12, wrapped.block).unwrap().is_empty());
+    assert_eq!(tx.pop_repair(1200, 10).unwrap().block, wrapped.block);
+    for pn in [1, 10] {
+        assert!(tx.ack(now, pn, wrapped.block).unwrap().is_empty());
+    }
+    assert_eq!(tx.ack(now, 12, wrapped.block).unwrap()[0].offsets, 2..3);
+    assert_eq!(tx.ack(now, 11, last.block).unwrap()[0].offsets, 1..2);
+    assert!(tx.ack(now, 13, wrapped.block).unwrap().is_empty());
 }
 
 #[test]
-fn resource_and_wire_validation() {
+fn receive_blocks_and_late_originals_across_wrap() {
     let now = Instant::now();
-    let mut recv = state(FecScheme::Xor);
-    assert!(
-        recv.source(
-            now,
-            SourceSymbolId {
-                flow: 0,
-                payload: 4
-            },
-            Bytes::new()
-        )
-        .is_err()
-    );
-    let r = RepairSymbol {
-        flow: 0,
-        block: 0,
+    let mut rx = state(2, 1, 0);
+    let source = |block| SourceSymbolId { index: 0, block };
+    let repair = |block, data| RepairSymbol {
+        k_eff: 1,
+        block,
         index: 1,
-        key: Bytes::new(),
-        data: Bytes::from_static(b"abc"),
+        data: Bytes::from_static(data),
     };
-    assert!(recv.repair(now, r).is_err());
-    for flow in 0..20 {
-        recv.source(
-            now,
-            SourceSymbolId { flow, payload: 0 },
-            Bytes::from_static(b"abc"),
-        )
+    let old = rx.repair(now, 2, repair(0, b"old")).unwrap().unwrap();
+    rx.queue_ack(now, old.block);
+    for block in std::iter::once(HALF_BLOCK_ID_RANGE - 1)
+        .chain(MAX_FEC_BLOCK - MAX_METADATA as u64..MAX_FEC_BLOCK)
+    {
+        assert!(
+            !rx.source(now, block + 3, source(block), Bytes::from_static(b"x"))
+                .unwrap()
+                .0
+        );
+    }
+    assert!(rx.floor > old.block);
+
+    // Receive the wrapped repair before the final repair of the previous cycle.
+    let wrapped_pn = BLOCK_ID_MODULUS + 6;
+    let wrapped = rx
+        .repair(now, wrapped_pn, repair(0, b"new"))
+        .unwrap()
         .unwrap();
+    let last = rx
+        .repair(now, wrapped_pn - 2, repair(MAX_FEC_BLOCK, b"last"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(wrapped.block, old.block + BLOCK_ID_MODULUS);
+    assert_eq!(last.block + 1, wrapped.block);
+    assert_eq!(wrapped.payloads, [Bytes::from_static(b"new")]);
+    assert_eq!(last.payloads, [Bytes::from_static(b"last")]);
+    for (block, pn) in [(MAX_FEC_BLOCK, wrapped_pn - 3), (0, wrapped_pn - 1)] {
+        assert!(rx.source(now, pn, source(block), Bytes::new()).unwrap().0);
     }
-    assert_eq!(recv.flows.len(), 8);
-    let mut send = state(FecScheme::Xor);
-    send.config.max_blocks = 1;
-    for _ in 0..4 {
-        assert!(send.protect(now, b"abc").is_some());
-    }
-    assert!(send.protect(now, b"abc").is_none());
-    assert_eq!(send.blocks(), 1);
-    send.discard_oversize(1);
-    assert!(!send.has_repair(1500));
-    send.config.max_bytes = 1;
-    assert!(send.protect(now, b"abc").is_none());
-    let mut recv = state(FecScheme::Xor);
-    recv.source(
-        now,
-        SourceSymbolId {
-            flow: 0,
-            payload: (1u64 << 40) << 8,
-        },
-        Bytes::from_static(b"abc"),
-    )
-    .unwrap();
-    assert_eq!(recv.receive.len(), 1);
+    rx.queue_ack(now, wrapped.block);
+    rx.queue_ack(now, last.block);
+    rx.expire(now);
+    assert_eq!(rx.pop_ack(), Some(0));
+    assert_eq!(rx.pop_ack(), Some(MAX_FEC_BLOCK));
+    assert!(rx.pop_ack().is_none());
+    assert!(
+        rx.repair(now, wrapped_pn + 1, repair(0, b"new"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn feedback_ignores_open_duplicate_unknown_and_expired_blocks() {
+    let now = Instant::now();
+    let mut tx = state(6, 4, 1);
+    let stream = StreamMeta {
+        id: StreamId::new(Side::Client, Dir::Uni, 0),
+        offsets: 0..0,
+        fin: true,
+    };
+    let source = tx
+        .protect(now, b"fin", std::slice::from_ref(&stream))
+        .unwrap();
+    assert!(tx.ack(now, 1, source.block).unwrap().is_empty());
+    tx.expire(now + Duration::from_millis(1));
+    assert!(tx.ack(now, 1, source.block).unwrap().is_empty());
+    tx.pop_repair(1200, 0).unwrap();
+    assert!(tx.ack(now, 1, 99).unwrap().is_empty());
+    let result = tx.ack(now, 1, source.block).unwrap();
+    assert_eq!(result.len(), 1);
+    assert!(result[0].fin);
+    assert!(tx.ack(now, 1, source.block).unwrap().is_empty());
+    let source = tx.protect(now, b"fin", &[stream]).unwrap();
+    tx.expire(now + Duration::from_millis(1));
+    tx.pop_repair(1200, 0).unwrap();
+    assert!(
+        tx.ack(now + Duration::from_secs(2), 1, source.block)
+            .unwrap()
+            .is_empty()
+    );
 }

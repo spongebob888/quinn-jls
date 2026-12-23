@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 use std::{
+    cell::Cell,
     io::{self, Write},
     net::ToSocketAddrs,
     sync::Arc,
@@ -9,8 +10,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
 use quinn::{
-    ClientConfig,
+    ClientConfig, FecConfig,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use rustls::{
@@ -217,4 +219,93 @@ fn jls_success() {
         });
 
     ()
+}
+
+#[tokio::test]
+async fn jls_fec_recovers_lost_datagram() -> Result<()> {
+    let fec = FecConfig::new(2, 1, Duration::ZERO)?;
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let cert = certificate.cert.der().clone();
+    let key = PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
+    let mut server_crypto = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key.into())?;
+    server_crypto.jls_config =
+        JlsServerConfig::new("fec-test".into(), "fec-key".into(), None, None).into();
+    let mut server_config =
+        quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_crypto)?));
+    server_config.initial_fec(Some(fec));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert)?;
+    let mut client_crypto = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_crypto.jls_config = JlsClientConfig::new("fec-test", "fec-key");
+    let mut client_config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_crypto)?));
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(false);
+    client_config
+        .transport_config(Arc::new(transport))
+        .initial_fec(Some(fec));
+
+    let addr = "127.0.0.1:0".parse()?;
+    let server = quinn::Endpoint::server(server_config, addr)?;
+    let client = quinn::Endpoint::client(addr)?;
+    client.set_default_client_config(client_config);
+    let relay = tokio::net::UdpSocket::bind(addr).await?;
+    let (client_addr, server_addr) = (client.local_addr()?, server.local_addr()?);
+
+    const PAYLOAD_LEN: usize = 900;
+    let drop_source = Cell::new(false);
+    let forward = async {
+        let mut buf = [0; 2048];
+        loop {
+            let (len, from) = relay.recv_from(&mut buf).await?;
+            let to = if from == client_addr {
+                // Once armed, drop the original, but forward the next packet carrying parity.
+                if len >= PAYLOAD_LEN && drop_source.replace(false) {
+                    continue;
+                }
+                server_addr
+            } else if from == server_addr {
+                client_addr
+            } else {
+                return Err(anyhow!("unexpected relay sender: {from}"));
+            };
+            relay.send_to(&buf[..len], to).await?;
+        }
+    };
+
+    let transfer = async {
+        let connecting = client.connect(relay.local_addr()?, "localhost")?;
+        let (tx, rx) =
+            tokio::try_join!(async { Ok::<_, anyhow::Error>(connecting.await?) }, async {
+                let incoming = server.accept().await.context("server endpoint closed")?;
+                Ok::<_, anyhow::Error>(incoming.await?)
+            })?;
+        assert_eq!(tx.is_jls(), Some(true));
+        assert_eq!(rx.is_jls(), Some(true));
+
+        let payload = Bytes::from(vec![0x5a; PAYLOAD_LEN]);
+        drop_source.set(true);
+        tx.send_datagram(payload.clone())?;
+        assert_eq!(rx.read_datagram().await?, payload);
+        assert!(!drop_source.get());
+        assert_eq!(tx.stats().fec.sources_tx, 1);
+        assert_eq!(tx.stats().fec.repairs_tx, 1);
+        let stats = rx.stats().fec;
+        assert_eq!(stats.sources_rx, 0);
+        assert_eq!(stats.repairs_rx, 1);
+        assert_eq!(stats.recovered, 1);
+        Ok(())
+    };
+
+    tokio::select! {
+        result = forward => result,
+        result = tokio::time::timeout(Duration::from_secs(5), transfer) => {
+            result.context("JLS FEC transfer timed out")?
+        }
+    }
 }

@@ -66,7 +66,7 @@ impl FrameStats {
             Frame::Padding => {}
             Frame::SourceSymbolId(_) => self.source_symbol_id += 1,
             Frame::RepairSymbol(_) => self.repair_symbol += 1,
-            Frame::RepairAck => self.repair_ack += 1,
+            Frame::RepairAck(_) => self.repair_ack += 1,
             Frame::Ping => self.ping += 1,
             Frame::Ack(_) => self.acks += 1,
             Frame::ResetStream(_) => self.reset_stream += 1,

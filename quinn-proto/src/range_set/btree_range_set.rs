@@ -100,8 +100,7 @@ impl RangeSet {
             .map(|(&x, &y)| (x, y))
     }
 
-    #[cfg(test)]
-    pub(super) fn remove(&mut self, x: Range<u64>) -> bool {
+    pub(crate) fn remove(&mut self, x: Range<u64>) -> bool {
         if x.is_empty() {
             return false;
         }
@@ -194,6 +193,14 @@ impl RangeSet {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub(crate) fn starting_at(&self, offset: u64) -> impl Iterator<Item = Range<u64>> + '_ {
+        let start = self
+            .pred(offset)
+            .filter(|&(_, end)| end > offset)
+            .map_or(offset, |(start, _)| start);
+        self.0.range(start..).map(|(&start, &end)| start..end)
     }
 
     pub(crate) fn iter(&self) -> Iter<'_> {

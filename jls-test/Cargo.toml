@@ -5,14 +5,6 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 
-[features]
-# Private, opt-in native interoperability instrumentation.
-fec-interop = ["quinn/__test-fec", "dep:serde_json", "tokio/process", "tokio/fs"]
-
-[dev-dependencies]
-quinn-udp = { path = "../quinn-udp" }
-tempfile = "3"
-
 [dependencies]
 anyhow = { workspace = true }
 bytes = { workspace = true }
@@ -25,7 +17,6 @@ rcgen = { workspace = true }
 rustls = { workspace = true, features = ["logging"]}
 rustls-pemfile = { workspace = true }
 serde = { workspace = true, optional = true  }
-serde_json = { workspace = true, optional = true }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "signal", "net"] }
 tracing = { workspace = true }

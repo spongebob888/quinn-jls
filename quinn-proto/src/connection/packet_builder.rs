@@ -212,6 +212,28 @@ impl PacketBuilder {
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
         let space_id = self.space;
+        let payload_start = self.partial_encode.start + self.partial_encode.header_len;
+        if let Some(sent) = &sent {
+            if sent.fec_repair && buffer.len() < self.min_size {
+                let padding = self.min_size - buffer.len();
+                buffer.resize(self.min_size, 0);
+                buffer[payload_start..].rotate_right(padding);
+            } else if sent.fec_source {
+                let min_payload_end = self.min_size.saturating_sub(frame::SourceSymbolId::SIZE);
+                let coded_end = buffer.len().max(min_payload_end);
+                if coded_end + frame::SourceSymbolId::SIZE <= self.max_size
+                    && let Some(fec) = &mut conn.fec
+                {
+                    buffer.resize(coded_end, 0);
+                    if let Some(id) =
+                        fec.protect(now, &buffer[payload_start..], &sent.stream_frames)
+                    {
+                        id.encode(buffer);
+                        conn.stats.frame_tx.source_symbol_id += 1;
+                    }
+                }
+            }
+        }
         let (size, padded) = self.finish(conn, now, buffer);
         let Some(sent) = sent else {
             return;

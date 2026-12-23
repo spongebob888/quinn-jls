@@ -51,6 +51,7 @@ impl SendBuffer {
         let base_offset = self.offset - self.unacked_len as u64;
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
+        self.retransmits.remove(range.clone());
 
         if range.start == base_offset && self.acks.is_empty() {
             // Acknowledgements mostly arrive in order: skip the range set
@@ -212,7 +213,18 @@ impl SendBuffer {
     /// Queue a range of sent but unacknowledged data to be retransmitted
     pub(super) fn retransmit(&mut self, range: Range<u64>) {
         debug_assert!(range.end <= self.unsent, "unsent data can't be lost");
-        self.retransmits.insert(range);
+        let mut start = range.start.max(self.offset - self.unacked_len as u64);
+        for acked in self
+            .acks
+            .starting_at(start)
+            .take_while(|acked| acked.start < range.end)
+        {
+            if start < acked.start {
+                self.retransmits.insert(start..acked.start);
+            }
+            start = start.max(acked.end);
+        }
+        self.retransmits.insert(start..range.end);
     }
 
     pub(super) fn retransmit_all_for_0rtt(&mut self) {
@@ -453,6 +465,23 @@ mod tests {
         assert_eq!(buf.poll_transmit(16), (0..8, true));
         buf.ack(0..8);
         assert_eq!(aggregate_unacked(&buf), &MSG[8..]);
+    }
+
+    #[test]
+    fn delivery_excludes_overlapping_retransmits() {
+        let mut buf = SendBuffer::new();
+        buf.write(Bytes::from_static(b"abcdefghijklmnop"));
+        assert_eq!(buf.poll_transmit(64).0, 0..16);
+        buf.retransmit(0..16);
+        buf.ack(3..7);
+        buf.ack(5..10);
+        buf.ack(0..2);
+        // The acknowledgments remove queued bytes and prevent later loss from restoring them.
+        assert_eq!(buf.poll_transmit(64).0, 2..3);
+        buf.retransmit(0..16);
+        assert_eq!(buf.poll_transmit(64).0, 2..3);
+        assert_eq!(buf.poll_transmit(64).0, 10..16);
+        assert!(!buf.has_unsent_data());
     }
 
     #[test]

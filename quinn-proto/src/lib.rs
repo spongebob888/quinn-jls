@@ -66,7 +66,7 @@ pub use config::{
 pub mod crypto;
 
 mod fec;
-pub use fec::{FecConfig, FecScheme, FecStats};
+pub use fec::{FecConfig, FecError, FecStats};
 
 mod frame;
 use crate::frame::Frame;
@@ -121,7 +121,7 @@ pub mod fuzzing {
     pub use crate::transport_parameters::TransportParameters;
     pub use bytes::{BufMut, BytesMut};
 
-    /// Exercise authenticated frame codecs, including draft-04 FEC frames.
+    /// Exercise authenticated frame codecs, including ShadowQUIC FEC frames.
     pub fn parse_frames(bytes: bytes::Bytes) {
         if let Ok(frames) = crate::frame::Iter::new(bytes) {
             for frame in frames {

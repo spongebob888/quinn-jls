@@ -61,7 +61,7 @@ pub use proto::BloomTokenLog;
 pub use proto::{
     AckFrequencyConfig, ApplicationClose, Chunk, ClientConfig, ClosedStream, ConfigError,
     ConnectError, ConnectionClose, ConnectionError, ConnectionId, ConnectionIdGenerator,
-    ConnectionStats, Dir, EcnCodepoint, EndpointConfig, FecConfig, FecScheme, FecStats, FrameStats,
+    ConnectionStats, Dir, EcnCodepoint, EndpointConfig, FecConfig, FecError, FecStats, FrameStats,
     FrameType, IdleTimeout, InvalidCid, MtuDiscoveryConfig, NoneTokenLog, NoneTokenStore,
     PathStats, RttEstimator, ServerConfig, Side, StdSystemTime, StreamId, TimeSource, TokenLog,
     TokenMemoryCache, TokenReuseError, TokenStore, Transmit, TransportConfig, TransportErrorCode,

@@ -502,6 +502,11 @@ impl Dedup {
         self.next - 1
     }
 
+    /// Packet numbers below this point can no longer pass deduplication.
+    pub(super) fn floor(&self) -> u64 {
+        self.next.saturating_sub(WINDOW_SIZE)
+    }
+
     /// Record a newly authenticated packet number.
     ///
     /// Returns whether the packet might be a duplicate.
