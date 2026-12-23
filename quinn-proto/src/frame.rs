@@ -134,6 +134,9 @@ frame_types! {
     ACK_FREQUENCY = 0xaf,
     IMMEDIATE_ACK = 0x1f,
     // DATAGRAM
+    SRC_SYMBOL_ID = 0xfec5,
+    REPAIR_SYMBOL = 0xfec6,
+    REPAIR_ACK = 0xfec7,
 }
 
 const STREAM_TYS: RangeInclusive<u64> = RangeInclusive::new(0x08, 0x0f);
@@ -164,6 +167,9 @@ pub(crate) enum Frame {
     AckFrequency(AckFrequency),
     ImmediateAck,
     HandshakeDone,
+    SourceSymbolId(SourceSymbolId),
+    RepairSymbol(RepairSymbol),
+    RepairAck,
 }
 
 impl Frame {
@@ -205,6 +211,9 @@ impl Frame {
             AckFrequency(_) => FrameType::ACK_FREQUENCY,
             ImmediateAck => FrameType::IMMEDIATE_ACK,
             HandshakeDone => FrameType::HANDSHAKE_DONE,
+            SourceSymbolId(_) => FrameType::SRC_SYMBOL_ID,
+            RepairSymbol(_) => FrameType::REPAIR_SYMBOL,
+            RepairAck => FrameType::REPAIR_ACK,
         }
     }
 
@@ -238,12 +247,68 @@ impl Frame {
             | PathResponse(_)
             | AckFrequency(_)
             | ImmediateAck
-            | HandshakeDone => false,
+            | HandshakeDone
+            | SourceSymbolId(_)
+            | RepairSymbol(_)
+            | RepairAck => false,
         }
     }
 
     pub(crate) fn is_ack_eliciting(&self) -> bool {
-        !matches!(*self, Self::Ack(_) | Self::Padding | Self::Close(_))
+        !matches!(
+            *self,
+            Self::Ack(_) | Self::RepairAck | Self::Padding | Self::Close(_)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SourceSymbolId {
+    pub flow: u64,
+    pub payload: u64,
+}
+impl SourceSymbolId {
+    #[cfg(test)]
+    pub(crate) const SIZE_BOUND: usize = 20;
+    pub(crate) fn encode(&self, out: &mut impl BufMut) {
+        out.write(FrameType::SRC_SYMBOL_ID);
+        out.write_var(self.flow);
+        out.write_var(self.payload);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RepairSymbol {
+    pub flow: u64,
+    pub block: u64,
+    pub index: u64,
+    pub key: Bytes,
+    pub data: Bytes,
+}
+impl RepairSymbol {
+    pub(crate) fn size(&self) -> usize {
+        4 + [
+            self.flow,
+            self.block,
+            self.index,
+            self.key.len() as u64,
+            self.data.len() as u64,
+        ]
+        .into_iter()
+        .map(|x| VarInt::from_u64(x).unwrap().size())
+        .sum::<usize>()
+            + self.key.len()
+            + self.data.len()
+    }
+    pub(crate) fn encode(&self, out: &mut impl BufMut) {
+        out.write(FrameType::REPAIR_SYMBOL);
+        out.write_var(self.flow);
+        out.write_var(self.block);
+        out.write_var(self.index);
+        out.write_var(self.key.len() as u64);
+        out.put_slice(&self.key);
+        out.write_var(self.data.len() as u64);
+        out.put_slice(&self.data);
     }
 }
 
@@ -746,6 +811,35 @@ impl Iter {
                 reordering_threshold: self.bytes.get()?,
             }),
             FrameType::IMMEDIATE_ACK => Frame::ImmediateAck,
+            FrameType::SRC_SYMBOL_ID => Frame::SourceSymbolId(SourceSymbolId {
+                flow: self.bytes.get_var()?,
+                payload: self.bytes.get_var()?,
+            }),
+            FrameType::REPAIR_SYMBOL => {
+                let flow = self.bytes.get_var()?;
+                let block = self.bytes.get_var()?;
+                let index = self.bytes.get_var()?;
+                let key = self.take_len()?;
+                let data = self.take_len()?;
+                if data.is_empty() {
+                    return Err(IterErr::Malformed);
+                }
+                Frame::RepairSymbol(RepairSymbol {
+                    flow,
+                    block,
+                    index,
+                    key,
+                    data,
+                })
+            }
+            FrameType::REPAIR_ACK => {
+                let largest = self.bytes.get_var()?;
+                let count = self.bytes.get_var()?;
+                let count = usize::try_from(count).map_err(|_| IterErr::Malformed)?;
+                let size = scan_ack_blocks(&self.bytes, largest, count)?;
+                self.bytes.advance(size);
+                Frame::RepairAck
+            }
             _ => {
                 if let Some(s) = ty.stream() {
                     Frame::Stream(Stream {
@@ -876,7 +970,7 @@ impl Iterator for AckIter<'_> {
     }
 }
 
-#[allow(unreachable_pub)] // fuzzing only
+#[allow(unreachable_pub)]// fuzzing only
 #[cfg_attr(feature = "arbitrary", derive(Arbitrary))]
 #[derive(Debug, Copy, Clone)]
 pub struct ResetStream {
@@ -1132,6 +1226,67 @@ mod test {
         let frames = frames(buf);
         assert_eq!(frames.len(), 1);
         assert_matches!(&frames[0], Frame::ImmediateAck);
+    }
+
+    #[test]
+    fn fec_wire_frames() {
+        use hex_literal::hex;
+        let mut buf = Vec::new();
+        SourceSymbolId {
+            flow: 0,
+            payload: 0x101,
+        }
+        .encode(&mut buf);
+        assert_eq!(buf, hex!("8000fec5 00 4101"));
+        assert_matches!(&frames(buf)[0], Frame::SourceSymbolId(id) if id.payload == 257);
+        let repair = RepairSymbol {
+            flow: 0,
+            block: 1,
+            index: 0,
+            key: Bytes::new(),
+            data: Bytes::from_static(b"abc"),
+        };
+        let mut buf = Vec::new();
+        repair.encode(&mut buf);
+        assert_eq!(buf, hex!("8000fec6 00 01 00 00 03 616263"));
+        assert_eq!(buf.len(), repair.size());
+        for end in 1..buf.len() {
+            let error = Iter::new(Bytes::copy_from_slice(&buf[..end]))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                TransportError::from(error).code,
+                TransportErrorCode::FRAME_ENCODING_ERROR
+            );
+        }
+        assert!(
+            Iter::new(Bytes::from_static(&hex!("8000fec6 00 00 00 00 00")))
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_err()
+        );
+        let parsed = frames(hex!("8000fec7 05 00 00 01").to_vec());
+        assert_matches!(parsed.as_slice(), [Frame::RepairAck, Frame::Ping]);
+        assert!(!parsed[0].is_ack_eliciting());
+        assert!(!parsed[0].allow_in_0rtt());
+        assert!(
+            Iter::new(Bytes::from_static(&hex!("8000fec7 00 00 01")))
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_err()
+        );
+        let mut buf = Vec::new();
+        SourceSymbolId {
+            flow: VarInt::MAX.0,
+            payload: VarInt::MAX.0,
+        }
+        .encode(&mut buf);
+        assert_eq!(buf.len(), SourceSymbolId::SIZE_BOUND);
+        assert_matches!(&frames(buf)[0], Frame::SourceSymbolId(id) if id.payload == VarInt::MAX.0);
     }
 
     const APPLICATION_ERROR_CODES: &[u64] = &[

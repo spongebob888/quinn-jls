@@ -278,6 +278,24 @@ impl PacketBuilder {
             "Mismatching crypto tag len"
         );
 
+        #[cfg(any(test, feature = "__test-fec"))]
+        let classification = if self.short_header && conn.config.fec_packet_observer.is_some() {
+            let payload = Bytes::copy_from_slice(
+                &buffer[self.partial_encode.start + self.partial_encode.header_len..],
+            );
+            let mut source = false;
+            let mut repair = false;
+            for frame in frame::Iter::new(payload).expect("outgoing frame payload") {
+                match frame.expect("outgoing frame") {
+                    frame::Frame::SourceSymbolId(_) => source = true,
+                    frame::Frame::RepairSymbol(_) => repair = true,
+                    _ => {}
+                }
+            }
+            Some((source, repair))
+        } else {
+            None
+        };
         buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut buffer[encode_start..];
@@ -288,6 +306,14 @@ impl PacketBuilder {
         );
 
         let len = buffer.len() - encode_start;
+        #[cfg(any(test, feature = "__test-fec"))]
+        if let Some((source, repair)) = classification {
+            conn.config.fec_packet_observer.as_ref().unwrap()(
+                &buffer[encode_start..],
+                source,
+                repair,
+            );
+        }
         conn.config.qlog_sink.emit_packet_sent(
             self.exact_number,
             len,

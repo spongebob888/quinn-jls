@@ -55,12 +55,18 @@ pub struct FrameStats {
     pub streams_blocked_uni: u64,
     pub stop_sending: u64,
     pub stream: u64,
+    pub source_symbol_id: u64,
+    pub repair_symbol: u64,
+    pub repair_ack: u64,
 }
 
 impl FrameStats {
     pub(crate) fn record(&mut self, frame: &Frame) {
         match frame {
             Frame::Padding => {}
+            Frame::SourceSymbolId(_) => self.source_symbol_id += 1,
+            Frame::RepairSymbol(_) => self.repair_symbol += 1,
+            Frame::RepairAck => self.repair_ack += 1,
             Frame::Ping => self.ping += 1,
             Frame::Ack(_) => self.acks += 1,
             Frame::ResetStream(_) => self.reset_stream += 1,
@@ -126,6 +132,9 @@ impl std::fmt::Debug for FrameStats {
             .field("STREAMS_BLOCKED_UNI", &self.streams_blocked_uni)
             .field("STOP_SENDING", &self.stop_sending)
             .field("STREAM", &self.stream)
+            .field("SRC_SYMBOL_ID", &self.source_symbol_id)
+            .field("REPAIR_SYMBOL", &self.repair_symbol)
+            .field("REPAIR_ACK", &self.repair_ack)
             .finish()
     }
 }
@@ -179,4 +188,6 @@ pub struct ConnectionStats {
     pub frame_rx: FrameStats,
     /// Statistics related to the current transmission path
     pub path: PathStats,
+    /// Forward erasure correction traffic and recovery.
+    pub fec: crate::FecStats,
 }

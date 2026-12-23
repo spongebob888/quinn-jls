@@ -605,12 +605,25 @@ impl StreamsState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn write_stream_frames(
         &mut self,
         buf: &mut Vec<u8>,
         max_buf_size: usize,
         fair: bool,
     ) -> StreamMetaVec {
+        self.write_stream_frames_fec(buf, max_buf_size, fair, false)
+            .0
+    }
+
+    pub(crate) fn write_stream_frames_fec(
+        &mut self,
+        buf: &mut Vec<u8>,
+        max_buf_size: usize,
+        fair: bool,
+        fec: bool,
+    ) -> (StreamMetaVec, bool) {
+        let mut retransmitted = false;
         let mut stream_frames = StreamMetaVec::new();
         while buf.len() + frame::Stream::SIZE_BOUND < max_buf_size {
             if max_buf_size
@@ -643,7 +656,13 @@ impl StreamsState {
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
             let max_buf_size = max_buf_size - buf.len() - 1 - VarInt::size(id.into());
-            let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+            let (offsets, encode_length) = if fec {
+                let (offsets, old) = stream.pending.poll_transmit_fec(max_buf_size);
+                retransmitted |= old || offsets.is_empty();
+                (offsets, true)
+            } else {
+                stream.pending.poll_transmit(max_buf_size)
+            };
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
@@ -678,7 +697,7 @@ impl StreamsState {
             stream_frames.push(meta);
         }
 
-        stream_frames
+        (stream_frames, retransmitted)
     }
 
     pub(crate) fn received_ack_of(&mut self, frame: frame::StreamMeta) {

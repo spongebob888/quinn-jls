@@ -682,6 +682,9 @@ impl Endpoint {
             Some(&server_config),
             &mut self.rng,
         );
+        if !server_config.crypto.supports_fec_selection() {
+            params.clear_fec();
+        }
         params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
         params.original_dst_cid = Some(incoming.token.orig_dst_cid);
         params.retry_src_cid = incoming.token.retry_src_cid;

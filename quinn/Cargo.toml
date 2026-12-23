@@ -48,6 +48,8 @@ qlog = ["proto/qlog"]
 # Internal (PRIVATE!) features used to aid testing.
 # Don't rely on these whatsoever. They may disappear at any time.
 
+__test-fec = ["proto/__test-fec"]
+
 __rustls-post-quantum-test =  ["rustls/prefer-post-quantum", "rustls-aws-lc-rs"]
 
 [dependencies]
@@ -104,6 +106,10 @@ required-features = ["rustls-ring"]
 [[example]]
 name = "single_socket"
 required-features = ["rustls-ring"]
+
+[[example]]
+name = "fec"
+required-features = ["rustls-ring", "runtime-tokio"]
 
 [[example]]
 name = "connection"

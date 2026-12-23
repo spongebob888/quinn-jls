@@ -67,6 +67,11 @@ pub trait Session: Send + Sync + 'static {
     /// These are only available after the first flight from the peer has been received.
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError>;
 
+    /// Locally selected server parameters, for backends supporting directional FEC selection.
+    fn local_transport_parameters(&self) -> Option<TransportParameters> {
+        None
+    }
+
     /// Writes handshake bytes into the given buffer and optionally returns the negotiated keys
     ///
     /// When the handshake proceeds to the next phase, this method will return a new set of
@@ -141,6 +146,11 @@ pub trait ClientConfig: Send + Sync {
 
 /// Server-side configuration for the crypto protocol
 pub trait ServerConfig: Send + Sync {
+    /// Whether server parameters can be selected after receiving ClientHello.
+    fn supports_fec_selection(&self) -> bool {
+        false
+    }
+
     /// Create the initial set of keys given the client's initial destination ConnectionId
     fn initial_keys(&self, version: u32, dst_cid: ConnectionId)
     -> Result<Keys, UnsupportedVersion>;

@@ -38,6 +38,7 @@ use crate::{
 mod util;
 use util::*;
 
+mod fec;
 mod token;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]

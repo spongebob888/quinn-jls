@@ -123,6 +123,14 @@ impl SendBuffer {
         (result, encode_length)
     }
 
+    /// Transmit with explicit length and report whether the range was retransmitted.
+    pub(super) fn poll_transmit_fec(&mut self, max_len: usize) -> (Range<u64>, bool) {
+        let retransmitted = !self.retransmits.is_empty();
+        // Leave the largest varint length available even if poll_transmit omits it.
+        let (range, _) = self.poll_transmit(max_len.saturating_sub(8));
+        (range, retransmitted)
+    }
+
     /// Returns data which is associated with a range
     ///
     /// This function can return a subset of the range, if the data is stored

@@ -35,6 +35,8 @@ tracing-log = ["tracing/log"]
 rustls-log = ["rustls?/logging"]
 # Enable qlog support
 qlog = ["dep:qlog"]
+# Private, non-default source-loss instrumentation for native interoperability tests.
+__test-fec = []
 
 [dependencies]
 arbitrary = { workspace = true, optional = true }

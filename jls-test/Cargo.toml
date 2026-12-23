@@ -5,6 +5,14 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+# Private, opt-in native interoperability instrumentation.
+fec-interop = ["quinn/__test-fec", "dep:serde_json", "tokio/process", "tokio/fs"]
+
+[dev-dependencies]
+quinn-udp = { path = "../quinn-udp" }
+tempfile = "3"
+
 [dependencies]
 anyhow = { workspace = true }
 bytes = { workspace = true }

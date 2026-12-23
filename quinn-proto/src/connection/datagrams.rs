@@ -83,6 +83,7 @@ impl Datagrams<'_> {
         let max_size = self.conn.path.current_mtu() as usize
             - self.conn.predict_1rtt_overhead(None)
             - Datagram::SIZE_BOUND;
+        let max_size = max_size.saturating_sub(self.conn.fec.as_ref().map_or(0, |f| f.reserve()));
         let limit = self
             .conn
             .peer_params
