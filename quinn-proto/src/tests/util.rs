@@ -25,6 +25,22 @@ use crate::{Accepting, Duration, Instant};
 
 pub(super) const DEFAULT_MTU: usize = 1452;
 
+pub(super) type FecCapture = Arc<Mutex<Vec<(Bytes, bool, bool)>>>;
+
+/// Record encrypted identity after classifying plaintext, never inspect ciphertext for frames.
+pub(super) fn capture_fec(config: &mut TransportConfig) -> FecCapture {
+    let packets = Arc::new(Mutex::new(Vec::new()));
+    let captured = packets.clone();
+    config.fec_packet_observer(Arc::new(move |data, source, repair| {
+        if source || repair {
+            let mut packets = captured.lock().unwrap();
+            assert!(packets.len() < 1024, "test capture bound exceeded");
+            packets.push((Bytes::copy_from_slice(data), source, repair));
+        }
+    }));
+    packets
+}
+
 pub(super) struct Pair {
     pub(super) server: TestEndpoint,
     pub(super) client: TestEndpoint,

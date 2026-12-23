@@ -42,6 +42,9 @@ pub struct TransportConfig {
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
     pub(crate) max_outgoing_bytes_per_second: Option<u64>,
+    pub(crate) fec: Option<crate::FecConfig>,
+    #[cfg(any(test, feature = "__test-fec"))]
+    pub(crate) fec_packet_observer: Option<Arc<dyn Fn(&[u8], bool, bool) + Send + Sync>>,
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
@@ -60,6 +63,28 @@ pub struct TransportConfig {
 }
 
 impl TransportConfig {
+    /// Private test instrumentation: encrypted packet identity and plaintext source/repair classification.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "__test-fec"))]
+    pub fn fec_packet_observer(
+        &mut self,
+        observer: Arc<dyn Fn(&[u8], bool, bool) + Send + Sync>,
+    ) -> &mut Self {
+        self.fec_packet_observer = Some(observer);
+        self
+    }
+
+    /// Enable draft-04 forward erasure correction, or disable it with `None`.
+    ///
+    /// Disabled by default. Invalid combinations of block and repair sizes panic.
+    pub fn fec_config(&mut self, config: Option<crate::FecConfig>) -> &mut Self {
+        if let Some(config) = &config {
+            config.validate();
+        }
+        self.fec = config;
+        self
+    }
+
     /// Maximum number of incoming bidirectional streams that may be open concurrently
     ///
     /// Must be nonzero for the peer to open any bidirectional streams.
@@ -397,6 +422,9 @@ impl Default for TransportConfig {
             pad_to_mtu: false,
             ack_frequency_config: None,
             max_outgoing_bytes_per_second: None,
+            fec: None,
+            #[cfg(any(test, feature = "__test-fec"))]
+            fec_packet_observer: None,
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
@@ -435,6 +463,9 @@ impl fmt::Debug for TransportConfig {
             pad_to_mtu,
             ack_frequency_config,
             max_outgoing_bytes_per_second,
+            fec,
+            #[cfg(any(test, feature = "__test-fec"))]
+                fec_packet_observer: _,
             persistent_congestion_threshold,
             keep_alive_interval,
             crypto_buffer_size,
@@ -464,6 +495,7 @@ impl fmt::Debug for TransportConfig {
             .field("mtu_discovery_config", mtu_discovery_config)
             .field("pad_to_mtu", pad_to_mtu)
             .field("ack_frequency_config", ack_frequency_config)
+            .field("fec", fec)
             .field(
                 "max_outgoing_bytes_per_second",
                 max_outgoing_bytes_per_second,

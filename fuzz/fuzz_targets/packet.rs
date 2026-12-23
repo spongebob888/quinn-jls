@@ -9,6 +9,8 @@ use proto::{
 };
 
 fuzz_target!(|data: PacketParams| {
+    // The same arbitrary bytes also exercise authenticated FEC frame parsing.
+    proto::fuzzing::parse_frames(data.buf.clone().freeze());
     let len = data.buf.len();
     let supported_versions = DEFAULT_SUPPORTED_VERSIONS.to_vec();
     if let Ok(decoded) = PartialDecode::new(
