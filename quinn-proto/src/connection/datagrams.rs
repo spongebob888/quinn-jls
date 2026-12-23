@@ -52,7 +52,7 @@ impl Datagrams<'_> {
         Ok(())
     }
 
-    /// Discard queued datagrams that no longer fit the active path, waking blocked senders.
+    /// Discard queued datagrams that no longer fit the send limit, waking blocked senders.
     pub(super) fn drop_oversized(&mut self) {
         let Some(max_datagram_size) = self.max_size() else {
             return;
@@ -75,15 +75,17 @@ impl Datagrams<'_> {
     /// estimate. The peer can also enforce an arbitrarily small fixed limit, but if the peer's
     /// limit is large this is guaranteed to be a little over a kilobyte at minimum.
     ///
-    /// Not necessarily the maximum size of received datagrams.
+    /// The limit reserves space for FEC when transmission is enabled. It does not describe
+    /// the maximum size of received datagrams.
     pub fn max_size(&self) -> Option<usize> {
         // We use the conservative overhead bound for any packet number, reducing the budget by at
         // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
         // datagrams to suffer avoidable packet loss.
-        let max_size = self.conn.path.current_mtu() as usize
-            - self.conn.predict_1rtt_overhead(None)
-            - Datagram::SIZE_BOUND;
-        let max_size = max_size.saturating_sub(self.conn.fec.as_ref().map_or(0, |f| f.reserve()));
+        let max_size = usize::from(self.conn.path.current_mtu()).saturating_sub(
+            self.conn.predict_1rtt_overhead(None)
+                + Datagram::SIZE_BOUND
+                + self.conn.fec_source_reserve(),
+        );
         let limit = self
             .conn
             .peer_params

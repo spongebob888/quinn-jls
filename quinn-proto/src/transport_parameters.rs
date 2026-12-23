@@ -22,7 +22,6 @@ use crate::{
     cid_queue::CidQueue,
     coding::{BufExt, BufMutExt, UnexpectedEnd},
     config::{EndpointConfig, ServerConfig, TransportConfig},
-    fec::config::Schemes,
     shared::ConnectionId,
 };
 
@@ -90,10 +89,6 @@ macro_rules! make_struct {
             /// Frequency
             pub(crate) min_ack_delay: Option<VarInt>,
 
-            pub(crate) fec_encode: Option<Schemes>,
-            pub(crate) fec_decode: Option<Schemes>,
-            pub(crate) fec_sources: Option<VarInt>,
-
             // Server-only
             /// The value of the Destination Connection ID field from the first Initial packet sent
             /// by the client
@@ -131,9 +126,6 @@ macro_rules! make_struct {
                     initial_src_cid: None,
                     grease_quic_bit: false,
                     min_ack_delay: None,
-                    fec_encode: None,
-                    fec_decode: None,
-                    fec_sources: None,
 
                     original_dst_cid: None,
                     retry_src_cid: None,
@@ -160,21 +152,6 @@ impl TransportParameters {
     ) -> Self {
         Self {
             initial_src_cid: Some(initial_src_cid),
-            fec_encode: config
-                .fec
-                .as_ref()
-                .map(|f| f.encode)
-                .filter(|s| s.wire_count != 0),
-            fec_decode: config
-                .fec
-                .as_ref()
-                .map(|f| f.decode)
-                .filter(|s| s.wire_count != 0),
-            fec_sources: config
-                .fec
-                .as_ref()
-                .filter(|f| f.encode.wire_count != 0)
-                .map(|f| VarInt::from_u32(f.sources as u32)),
             initial_max_streams_bidi: config.max_concurrent_bidi_streams,
             initial_max_streams_uni: config.max_concurrent_uni_streams,
             initial_max_data: config.receive_window,
@@ -338,27 +315,6 @@ impl TransportParameters {
         for idx in ids {
             let id = TransportParameterId::SUPPORTED[*idx as usize];
             match id {
-                TransportParameterId::FecEncode | TransportParameterId::FecDecode => {
-                    let schemes = if id == TransportParameterId::FecEncode {
-                        self.fec_encode
-                    } else {
-                        self.fec_decode
-                    };
-                    if let Some(schemes) = schemes {
-                        let mut value = Vec::new();
-                        schemes.write(&mut value);
-                        w.write_var(id as u64);
-                        w.write_var(value.len() as u64);
-                        w.put_slice(&value);
-                    }
-                }
-                TransportParameterId::FecSources => {
-                    if let Some(x) = self.fec_sources {
-                        w.write_var(id as u64);
-                        w.write_var(x.size() as u64);
-                        w.write(x);
-                    }
-                }
                 TransportParameterId::ReservedTransportParameter => {
                     if let Some(param) = self.grease_transport_parameter {
                         param.write(w);
@@ -483,27 +439,6 @@ impl TransportParameters {
             let remaining_before = r.remaining();
 
             match id {
-                TransportParameterId::FecEncode | TransportParameterId::FecDecode => {
-                    let target = if id == TransportParameterId::FecEncode {
-                        &mut params.fec_encode
-                    } else {
-                        &mut params.fec_decode
-                    };
-                    if target.is_some() {
-                        return Err(Error::Malformed);
-                    }
-                    *target = Some(Schemes::read(&mut r.take(len))?);
-                }
-                TransportParameterId::FecSources => {
-                    if params.fec_sources.is_some() {
-                        return Err(Error::Malformed);
-                    }
-                    let value: VarInt = r.take(len).get()?;
-                    if value.0 == 0 || value.0 > 256 {
-                        return Err(Error::IllegalValue);
-                    }
-                    params.fec_sources = Some(value);
-                }
                 TransportParameterId::OriginalDestinationConnectionId => {
                     decode_cid(len, &mut params.original_dst_cid, r)?
                 }
@@ -717,14 +652,11 @@ pub(crate) enum TransportParameterId {
 
     // https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency#section-10.1
     MinAckDelayDraft07 = 0xFF04DE1B,
-    FecEncode = 0xfece01,
-    FecDecode = 0xfecd02,
-    FecSources = 0xfecb02,
 }
 
 impl TransportParameterId {
     /// Array with all supported transport parameter IDs
-    const SUPPORTED: [Self; 24] = [
+    const SUPPORTED: [Self; 21] = [
         Self::MaxIdleTimeout,
         Self::MaxUdpPayloadSize,
         Self::InitialMaxData,
@@ -746,9 +678,6 @@ impl TransportParameterId {
         Self::RetrySourceConnectionId,
         Self::GreaseQuicBit,
         Self::MinAckDelayDraft07,
-        Self::FecEncode,
-        Self::FecDecode,
-        Self::FecSources,
     ];
 }
 
@@ -788,9 +717,6 @@ impl TryFrom<u64> for TransportParameterId {
             id if Self::RetrySourceConnectionId == id => Self::RetrySourceConnectionId,
             id if Self::GreaseQuicBit == id => Self::GreaseQuicBit,
             id if Self::MinAckDelayDraft07 == id => Self::MinAckDelayDraft07,
-            id if Self::FecEncode == id => Self::FecEncode,
-            id if Self::FecDecode == id => Self::FecDecode,
-            id if Self::FecSources == id => Self::FecSources,
             _ => return Err(()),
         };
         Ok(param)
@@ -815,43 +741,15 @@ mod test {
     use super::*;
 
     #[test]
-    fn fec_parameter_bytes_and_malformed() {
-        use crate::FecScheme;
+    fn legacy_fec_parameters_are_ignored_and_not_emitted() {
         use hex_literal::hex;
         let encoded = hex!("80fece01 03 02 08 0b 80fecd02 02 01 0b 80fecb02 01 04");
         let params = TransportParameters::read(Side::Server, &mut &encoded[..]).unwrap();
-        assert_eq!(
-            params.fec_encode.unwrap().iter().collect::<Vec<_>>(),
-            vec![FecScheme::ReedSolomon, FecScheme::Xor]
-        );
-        assert_eq!(params.fec_decode.unwrap().singleton(), Some(FecScheme::Xor));
-        assert_eq!(params.fec_sources.unwrap().0, 4);
         let mut out = Vec::new();
         params.write(&mut out);
-        assert!(out.windows(encoded.len()).any(|w| w == encoded));
-        assert!(!out.windows(4).any(|w| w == hex!("80fec002")));
-        for input in [
-            hex!("80fece01 02 02 08").as_slice(),
-            hex!("80fece01 03 01 08 0b").as_slice(),
-            hex!("80fece01 02 01 08 80fece01 02 01 08").as_slice(),
-            hex!("80fecb02 02 04 00").as_slice(),
-            hex!("80fecb02 01 00").as_slice(),
-            hex!("80fecd02 01 40").as_slice(),
-        ] {
-            assert!(
-                TransportParameters::read(Side::Server, &mut &input[..]).is_err(),
-                "{input:?}"
-            );
+        for id in [hex!("80fece01"), hex!("80fecd02"), hex!("80fecb02")] {
+            assert!(!out.windows(id.len()).any(|w| w == id));
         }
-        let unknown = hex!("80fece01 02 01 2a");
-        assert!(
-            TransportParameters::read(Side::Server, &mut &unknown[..])
-                .unwrap()
-                .fec_encode
-                .unwrap()
-                .singleton()
-                .is_none()
-        );
     }
 
     #[test]

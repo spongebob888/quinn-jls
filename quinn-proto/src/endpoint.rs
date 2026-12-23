@@ -396,6 +396,7 @@ impl Endpoint {
             now,
             tls,
             config.transport,
+            config.initial_fec,
             SideArgs::Client {
                 token_store: config.token_store,
                 server_name: server_name.into(),
@@ -682,9 +683,6 @@ impl Endpoint {
             Some(&server_config),
             &mut self.rng,
         );
-        if !server_config.crypto.supports_fec_selection() {
-            params.clear_fec();
-        }
         params.stateless_reset_token = Some(ResetToken::new(&*self.config.reset_key, loc_cid));
         params.original_dst_cid = Some(incoming.token.orig_dst_cid);
         params.retry_src_cid = incoming.token.retry_src_cid;
@@ -727,6 +725,7 @@ impl Endpoint {
         let args = ConnectionArgs {
             endpoint_config: self.config.clone(),
             transport_config: server_config.transport.clone(),
+            initial_fec: server_config.initial_fec,
             init_cid: dst_cid,
             loc_cid,
             rem_cid: src_cid,
@@ -1010,6 +1009,7 @@ impl Endpoint {
         now: Instant,
         tls: Box<dyn crypto::Session>,
         transport_config: Arc<TransportConfig>,
+        initial_fec: crate::fec::DirectionalConfig,
         side_args: SideArgs,
     ) -> Connection {
         let mut rng_seed = [0; 32];
@@ -1021,6 +1021,7 @@ impl Endpoint {
             ConnectionArgs {
                 endpoint_config: self.config.clone(),
                 transport_config,
+                initial_fec,
                 init_cid,
                 loc_cid,
                 rem_cid,

@@ -10,6 +10,7 @@ pub(super) struct Send {
     pub(super) priority: i32,
     /// Whether a frame containing a FIN bit must be transmitted, even if we don't have any new data
     pub(super) fin_pending: bool,
+    pub(super) fin_sent: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
     /// Value of `max_data` for which a `STREAM_DATA_BLOCKED` frame was most recently queued
@@ -28,6 +29,7 @@ impl Send {
             pending: SendBuffer::new(),
             priority: 0,
             fin_pending: false,
+            fin_sent: false,
             connection_blocked: false,
             data_blocked_limit: None,
             stop_reason: None,
@@ -96,6 +98,7 @@ impl Send {
         match &mut self.state {
             SendState::DataSent { finish_acked } => {
                 *finish_acked |= frame.fin;
+                self.fin_pending &= !*finish_acked;
                 *finish_acked && self.pending.is_fully_acked()
             }
             _ => false,
