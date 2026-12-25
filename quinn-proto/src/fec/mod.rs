@@ -50,6 +50,12 @@ struct ReceiveBlock {
     repairs: BTreeMap<u8, Bytes>,
 }
 
+impl ReceiveBlock {
+    fn repair_width(&self) -> Option<usize> {
+        self.repairs.values().map(Bytes::len).min()
+    }
+}
+
 struct SentBlock {
     deadline: Instant,
     // Largest peer packet number received when the first repair was sent.
@@ -392,10 +398,7 @@ impl State {
         if let Some(b) = self.receive.get(&block) {
             if b.k_eff.is_some_and(|k| i >= k)
                 || b.repair_bound.is_some_and(|r| pn >= r)
-                || b.repairs
-                    .values()
-                    .next()
-                    .is_some_and(|p| data.len() > p.len())
+                || b.repair_width().is_some_and(|width| data.len() > width)
             {
                 return Err(invalid("inconsistent FEC source"));
             }
@@ -444,16 +447,34 @@ impl State {
                     .iter()
                     .flatten()
                     .any(|s| s.len() > symbol.data.len())
-                || b.repairs
-                    .values()
-                    .next()
-                    .is_some_and(|r| r.len() != symbol.data.len())
             {
                 return Err(invalid("inconsistent FEC repair"));
             }
+            if let Some(width) = b.repair_width() {
+                // Only bytes beyond the shortest repair can be treated as wire padding.
+                let incoming = symbol.data.len();
+                let valid_padding = if incoming < width {
+                    b.repairs
+                        .values()
+                        .all(|r| r[incoming..width].iter().all(|&byte| byte == 0))
+                } else {
+                    symbol.data[width..].iter().all(|&byte| byte == 0)
+                };
+                if !valid_padding {
+                    return Err(invalid("inconsistent FEC repair padding"));
+                }
+            }
             if let Some(existing) = b.repairs.get(&symbol.index) {
-                if existing != &symbol.data {
+                let shared = existing.len().min(symbol.data.len());
+                if existing[..shared] != symbol.data[..shared] {
                     return Err(invalid("conflicting FEC repair"));
+                }
+                if symbol.data.len() < existing.len() {
+                    self.receive
+                        .get_mut(&block)
+                        .unwrap()
+                        .repairs
+                        .insert(symbol.index, Bytes::copy_from_slice(&symbol.data));
                 }
                 return Ok(None);
             }
@@ -480,7 +501,7 @@ impl State {
         if b.repairs.len() < missing {
             return None;
         }
-        let width = b.repairs.values().next()?.len();
+        let width = b.repair_width()?;
         let cost = missing * (source.len() * (width + 32) + missing * (width + missing));
         if self.recovered.len() == MAX_METADATA
             || cost > self.work
@@ -491,7 +512,7 @@ impl State {
             return None;
         }
         self.work -= cost;
-        let output = codec::recover(k, source, b.repairs.iter())?;
+        let output = codec::recover(k, source, b.repairs.iter(), width)?;
         let mut mask = [0; 4];
         for (i, _) in &output {
             mask[*i / 64] |= 1 << (*i % 64);

@@ -318,11 +318,13 @@ fn fec_repair_uses_actual_packet_number_length() {
 
 #[test]
 fn fec_timed_repair_with_padding_and_mtu_reduction() {
+    const MTU: u16 = 1400;
     let mut transport = TransportConfig::default();
     transport
-        .initial_mtu(1400)
+        .initial_mtu(MTU)
         .mtu_discovery_config(None)
         .enable_segmentation_offload(true)
+        .deterministic_packet_numbers(true)
         .pad_to_mtu(true);
     let mut client = client_config();
     client.transport_config(Arc::new(transport));
@@ -358,13 +360,38 @@ fn fec_timed_repair_with_padding_and_mtu_reduction() {
         .poll_transmit(now, 10, &mut packet)
         .unwrap();
     assert!(source.segment_size.is_none());
-    assert!(source.size < 1400);
+    assert_eq!(source.size, usize::from(MTU));
     assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 1);
     assert_eq!(
         pair.client_conn_mut(c).poll_timeout(),
         Some(now + Duration::from_millis(10))
     );
-    packet.clear(); // Drop the original and drive only the FEC flush deadline.
+    // Inspect the authenticated original without delivering it to the connection.
+    pair.server.capture_inbound_packets = true;
+    pair.server
+        .inbound
+        .push_back((now, source.ecn, packet.as_slice().into()));
+    pair.server.drive_incoming(now, pair.client.addr);
+    pair.server.discard_connection_events(s);
+    let payload = pair.server.captured_packets.pop().unwrap();
+    let mut frames = frame::Iter::new(payload.into()).unwrap();
+    let mut coded_len = 0;
+    let mut has_datagram = false;
+    loop {
+        let (frame, size) = frames.next_with_size().unwrap();
+        match frame.unwrap() {
+            Frame::SourceSymbolId(_) => break,
+            Frame::Padding => panic!("padding must follow the source marker"),
+            Frame::Datagram(_) => has_datagram = true,
+            _ => {}
+        }
+        coded_len += size;
+    }
+    assert!(has_datagram);
+    assert_matches!(frames.next().unwrap().unwrap(), Frame::Padding);
+    assert!(frames.all(|frame| matches!(frame.unwrap(), Frame::Padding)));
+
+    packet.clear();
     pair.time = now + Duration::from_millis(10);
     let now = pair.time;
     pair.client_conn_mut(c).handle_timeout(now);
@@ -373,25 +400,19 @@ fn fec_timed_repair_with_padding_and_mtu_reduction() {
         .poll_transmit(now, 10, &mut packet)
         .unwrap();
     assert!(repair.segment_size.is_none());
-    assert_eq!(repair.size, 1400);
-    pair.server.capture_inbound_packets = true;
+    assert_eq!(repair.size, usize::from(MTU));
     pair.server
         .inbound
         .push_back((now, repair.ecn, packet.as_slice().into()));
     pair.drive_server();
     let payload = pair.server.captured_packets.pop().unwrap();
-    let mut frames = frame::Iter::new(payload.into()).unwrap().filter_map(|f| {
-        let f = f.unwrap();
-        (!matches!(f, Frame::Padding)).then_some(f)
-    });
-    let Frame::RepairSymbol(repair) = frames.next().unwrap() else {
-        panic!("expected repair");
+    let mut frames = frame::Iter::new(payload.into()).unwrap();
+    let Frame::RepairSymbol(repair) = frames.next().unwrap().unwrap() else {
+        panic!("expected repair followed by zero padding");
     };
     assert_eq!(repair.k_eff, 1);
-    assert!(
-        repair.data.len() < 32,
-        "padding must not increase the parity width"
-    );
+    assert!(repair.data.len() > coded_len);
+    assert!(repair.data[coded_len..].iter().all(|&byte| byte == 0));
     assert!(frames.next().is_none());
     assert_eq!(pair.server_datagrams(s).recv().unwrap(), short);
     assert_eq!(pair.server_conn_mut(s).stats().fec.recovered, 1);

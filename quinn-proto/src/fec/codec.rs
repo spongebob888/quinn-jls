@@ -56,6 +56,7 @@ pub(super) fn recover<'a>(
     k: u8,
     sources: &[Option<Bytes>],
     repairs: impl Iterator<Item = (&'a u8, &'a Bytes)>,
+    width: usize,
 ) -> Option<Vec<(usize, Bytes)>> {
     let missing: Vec<_> = sources
         .iter()
@@ -66,7 +67,7 @@ pub(super) fn recover<'a>(
     let mut matrix = Vec::with_capacity(m);
     let mut data = Vec::with_capacity(m);
     for (&row, symbol) in repairs.take(m) {
-        let mut rhs = symbol.to_vec();
+        let mut rhs = symbol[..width].to_vec();
         for (i, src) in sources.iter().enumerate() {
             if let Some(src) = src {
                 add(&mut rhs, src, coeff(k, row, i));

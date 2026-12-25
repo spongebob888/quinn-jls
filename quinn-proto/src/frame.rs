@@ -861,7 +861,7 @@ impl Iter {
             FrameType::SRC_SYMBOL_ID => {
                 let index = self.bytes.get::<u8>()?;
                 let block = get_block(&mut self.bytes)?;
-                if self.bytes.has_remaining() {
+                if self.bytes.iter().any(|&byte| byte != 0) {
                     return Err(IterErr::Malformed);
                 }
                 Frame::SourceSymbolId(SourceSymbolId { index, block })
@@ -1281,6 +1281,11 @@ mod test {
         id.encode(&mut buf);
         assert_eq!(buf, hex!("7f01 07 0102030405"));
         assert_matches!(&frames(buf.clone())[0], Frame::SourceSymbolId(x) if *x == id);
+        buf.extend_from_slice(&[0, 0]);
+        assert_matches!(
+            frames(buf.clone()).as_slice(),
+            [Frame::SourceSymbolId(x), Frame::Padding] if *x == id
+        );
         buf.push(1);
         assert!(Iter::new(buf.into()).unwrap().next().unwrap().is_err());
 
