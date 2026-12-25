@@ -125,11 +125,31 @@ impl SendBuffer {
     }
 
     /// Transmit with explicit length and report whether the range was retransmitted.
-    pub(super) fn poll_transmit_fec(&mut self, max_len: usize) -> (Range<u64>, bool) {
-        let retransmitted = !self.retransmits.is_empty();
-        // Leave the largest varint length available even if poll_transmit omits it.
-        let (range, _) = self.poll_transmit(max_len.saturating_sub(8));
-        (range, retransmitted)
+    pub(super) fn poll_transmit_fec(&mut self, mut max_len: usize) -> (Range<u64>, bool) {
+        debug_assert!(max_len > VarInt::MAX_SIZE);
+        let retransmit = self.retransmits.pop_min();
+        let retransmitted = retransmit.is_some();
+        let range = retransmit.unwrap_or(self.unsent..self.offset);
+        if range.start != 0 {
+            max_len -= VarInt(range.start).size();
+        }
+
+        let max_len = max_len as u64;
+        // Start with the smallest length field. Near a varint boundary, reducing the payload
+        // can also shrink the field, so test each candidate instead of reserving a fixed width.
+        let mut len = (range.end - range.start).min(max_len - 1);
+        while len + VarInt(len).size() as u64 > max_len {
+            len -= 1;
+        }
+        let end = range.start + len;
+        if retransmitted {
+            if end != range.end {
+                self.retransmits.insert(end..range.end);
+            }
+        } else {
+            self.unsent = end;
+        }
+        (range.start..end, retransmitted)
     }
 
     /// Returns data which is associated with a range
@@ -302,6 +322,37 @@ mod tests {
             buf.poll_transmit(58),
             (MSG.len() as u64..MSG.len() as u64, true)
         );
+    }
+
+    #[test]
+    fn fec_length_varint_boundaries() {
+        let data = Bytes::from(vec![0; 16_388]);
+        for (budget, expected) in [
+            (64, 63),
+            (65, 63),
+            (66, 64),
+            (16_385, 16_383),
+            (16_386, 16_383),
+            (16_387, 16_383),
+            (16_388, 16_384),
+        ] {
+            let mut buf = SendBuffer::new();
+            buf.write(data.clone());
+            assert_eq!(buf.poll_transmit_fec(budget), (0..expected, false));
+        }
+    }
+
+    #[test]
+    fn fec_length_counts_offset_and_preserves_retransmit_remainder() {
+        let mut buf = SendBuffer::new();
+        buf.write(Bytes::from_static(&[0; 150]));
+        assert_eq!(buf.poll_transmit_fec(140), (0..138, false));
+        buf.retransmit(64..138);
+        // Two bytes for offset 64 leave 65 bytes for length and payload.
+        assert_eq!(buf.poll_transmit_fec(67), (64..127, true));
+        assert_eq!(buf.poll_transmit_fec(14), (127..138, true));
+        assert_eq!(buf.poll_transmit_fec(15), (138..150, false));
+        assert_eq!(buf.poll_transmit_fec(9), (150..150, false));
     }
 
     #[test]

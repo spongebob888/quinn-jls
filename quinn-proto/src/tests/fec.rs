@@ -323,6 +323,43 @@ fn fec_stream_fin_and_fallback() {
 }
 
 #[test]
+fn fec_stream_fills_mtu_without_padding() {
+    const MTU: u16 = 1400;
+    let mut transport = TransportConfig::default();
+    transport
+        .initial_mtu(MTU)
+        .mtu_discovery_config(None)
+        .pad_to_mtu(false);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (c, _) = pair.connect_with(client);
+    let now = pair.time;
+    pair.client_conn_mut(c)
+        .enable_fec_transmit(config())
+        .unwrap();
+    let stream = pair.client_streams(c).open(Dir::Uni).unwrap();
+    let data = vec![0; 3 * usize::from(MTU)];
+    assert_eq!(
+        pair.client_send(c, stream).write(&data).unwrap(),
+        data.len()
+    );
+
+    let conn = pair.client_conn_mut(c);
+    let before = conn.stats();
+    let mut packet = Vec::new();
+    // The second STREAM frame also needs to encode a nonzero offset.
+    for _ in 0..2 {
+        packet.clear();
+        let tx = conn.poll_transmit(now, 1, &mut packet).unwrap();
+        assert_eq!(tx.size, usize::from(MTU));
+    }
+    let after = conn.stats();
+    assert_eq!(after.frame_tx.stream - before.frame_tx.stream, 2);
+    assert_eq!(after.fec.sources_tx - before.fec.sources_tx, 2);
+}
+
+#[test]
 fn fec_repair_uses_actual_packet_number_length() {
     const MTU: u16 = 1400;
     for (delta, repair_fits) in [(126, true), (127, false)] {
