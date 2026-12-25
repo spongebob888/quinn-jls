@@ -52,7 +52,6 @@ fn fec_datagram_loss_and_late_originals() {
     assert_eq!(captured.iter().filter(|(_, _, r)| *r).count(), 2);
     let mut delayed = Vec::new();
     for (tx, bytes) in pair.client.outbound.drain(..) {
-        assert!(tx.segment_size.is_none());
         if captured.iter().any(|(id, s, _)| *s && id == &bytes) && delayed.len() < 2 {
             delayed.push((tx.ecn, bytes));
         } else {
@@ -81,6 +80,55 @@ fn fec_datagram_loss_and_late_originals() {
     pair.server.drive(pair.time, pair.client.addr);
     assert!(pair.server_datagrams(s).recv().is_none());
     assert_eq!(pair.server_conn_mut(s).stats().fec.sources_tx, 0);
+}
+
+#[test]
+fn fec_recovers_datagrams_from_gso_batched_repairs() {
+    for pad_to_mtu in [false, true] {
+        let mut client = client_config();
+        let mut transport = TransportConfig::default();
+        transport
+            .enable_segmentation_offload(true)
+            .deterministic_packet_numbers(true)
+            .initial_mtu(1400)
+            .mtu_discovery_config(None)
+            .pad_to_mtu(pad_to_mtu);
+        client.transport_config(Arc::new(transport));
+        let mut pair = Pair::default();
+        let (c, s) = pair.connect_with(client);
+        let fec = FecConfig::new(4, 2, Duration::from_millis(10)).unwrap();
+        pair.server_conn_mut(s).arm_fec_receive(fec).unwrap();
+        let now = pair.time;
+        let client = pair.client_conn_mut(c);
+        client.enable_fec_transmit(fec).unwrap();
+        let expected = [Bytes::from(vec![1; 800]), Bytes::from(vec![2; 794])];
+        for data in &expected {
+            client.datagrams().send(data.clone(), false).unwrap();
+        }
+        let mut packet = Vec::new();
+        let sources = client.poll_transmit(now, 2, &mut packet).unwrap();
+        let segment_size = sources.segment_size.expect("GSO-batched FEC sources");
+        assert_eq!(packet.chunks(segment_size).count(), 2);
+        assert_eq!(client.stats().fec.sources_tx, 2);
+        assert_eq!(client.stats().fec.repairs_tx, 0);
+
+        // Drop both sources and deliver only the two repair segments from the next batch.
+        packet.clear();
+        let repairs = client.poll_transmit(now, 2, &mut packet).unwrap();
+        let segment_size = repairs.segment_size.expect("GSO-batched FEC repairs");
+        assert_eq!(packet.chunks(segment_size).count(), 2);
+        assert_eq!(client.stats().fec.repairs_tx, 2);
+        for datagram in packet.chunks(segment_size) {
+            pair.server
+                .inbound
+                .push_back((now, repairs.ecn, datagram.into()));
+        }
+        pair.drive_server();
+        assert_eq!(pair.server_conn_mut(s).stats().fec.recovered, 2);
+        assert_eq!(pair.server_datagrams(s).recv(), Some(expected[0].clone()));
+        assert_eq!(pair.server_datagrams(s).recv(), Some(expected[1].clone()));
+        assert!(pair.server_datagrams(s).recv().is_none());
+    }
 }
 
 #[test]
