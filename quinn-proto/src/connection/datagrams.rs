@@ -5,10 +5,7 @@ use thiserror::Error;
 use tracing::{debug, trace};
 
 use super::{Connection, Event};
-use crate::{
-    TransportError,
-    frame::{Datagram, FrameStruct},
-};
+use crate::{TransportError, VarInt, frame::Datagram};
 
 /// API to control datagram traffic
 pub struct Datagrams<'a> {
@@ -81,18 +78,15 @@ impl Datagrams<'_> {
         // We use the conservative overhead bound for any packet number, reducing the budget by at
         // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
         // datagrams to suffer avoidable packet loss.
-        let max_size = usize::from(self.conn.path.current_mtu()).saturating_sub(
-            self.conn.predict_1rtt_overhead(None)
-                + Datagram::SIZE_BOUND
-                + self.conn.fec_source_reserve(),
-        );
-        let limit = self
-            .conn
-            .peer_params
-            .max_datagram_frame_size?
-            .into_inner()
-            .saturating_sub(Datagram::SIZE_BOUND as u64);
-        Some(limit.min(max_size as u64) as usize)
+        let path_budget = usize::from(self.conn.path.current_mtu())
+            .saturating_sub(self.conn.predict_1rtt_overhead(None) + self.conn.fec_source_reserve())
+            as u64;
+        let peer_budget = self.conn.peer_params.max_datagram_frame_size?.into_inner();
+        let budget = peer_budget.min(path_budget);
+        if budget < 2 {
+            return None;
+        }
+        Some(budget.saturating_sub(1 + VarInt(path_budget).size() as u64) as usize)
     }
 
     /// Receive an unreliable, unordered datagram

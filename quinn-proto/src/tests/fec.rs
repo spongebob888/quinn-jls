@@ -360,6 +360,44 @@ fn fec_stream_fills_mtu_without_padding() {
 }
 
 #[test]
+fn fec_datagram_uses_exact_frame_budget() {
+    const MTU: u16 = 1400;
+    let mut transport = TransportConfig::default();
+    transport
+        .initial_mtu(MTU)
+        .mtu_discovery_config(None)
+        .deterministic_packet_numbers(true)
+        .pad_to_mtu(false);
+    let mut client = client_config();
+    client.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (c, s) = pair.connect_with(client);
+    pair.server_conn_mut(s).arm_fec_receive(config()).unwrap();
+    pair.client_conn_mut(c)
+        .enable_fec_transmit(config())
+        .unwrap();
+    // The limit budgets for a four-byte packet number, so use one to test the exact fit.
+    pair.client_conn_mut(c)
+        .test_set_next_packet_number_delta(1 << 23);
+    let max_size = pair.client_datagrams(c).max_size().unwrap();
+    let data = Bytes::from(vec![1; max_size]);
+    pair.client_datagrams(c).send(data.clone(), false).unwrap();
+    let mut packet = Vec::new();
+    let now = pair.time;
+    let tx = pair
+        .client_conn_mut(c)
+        .poll_transmit(now, 1, &mut packet)
+        .unwrap();
+    assert_eq!(tx.size, usize::from(MTU));
+    assert_eq!(pair.client_conn_mut(c).stats().fec.sources_tx, 1);
+    pair.server
+        .inbound
+        .push_back((now, tx.ecn, packet.as_slice().into()));
+    pair.drive_server();
+    assert_eq!(pair.server_datagrams(s).recv(), Some(data));
+}
+
+#[test]
 fn fec_repair_uses_actual_packet_number_length() {
     const MTU: u16 = 1400;
     for (delta, repair_fits) in [(126, true), (127, false)] {
@@ -378,9 +416,9 @@ fn fec_repair_uses_actual_packet_number_length() {
             .unwrap();
         // With no intervening ACK, the repair needs a two-byte packet number at delta 128.
         conn.test_set_next_packet_number_delta(delta);
-        // Fill a packet with two DATAGRAM frames. Replace the public limit's worst-case
-        // header bounds with a one-byte packet number and two three-byte DATAGRAM headers.
-        let payload = conn.datagrams().max_size().unwrap() + Datagram::SIZE_BOUND + 3 - 6;
+        // Fill a packet with two DATAGRAM frames. The one-byte packet number saves
+        // three bytes relative to the public limit, making room for the second frame header.
+        let payload = conn.datagrams().max_size().unwrap();
         for len in [payload / 2, payload - payload / 2] {
             conn.datagrams()
                 .send(Bytes::from(vec![0; len]), false)

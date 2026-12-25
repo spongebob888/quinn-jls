@@ -30,7 +30,6 @@ use crate::{
     Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
-    frame::FrameStruct,
     packet::{Header, InitialHeader, PacketNumber},
     shared::{ConnectionEventInner, DatagramConnectionEvent},
     transport_parameters::TransportParameters,
@@ -3563,6 +3562,31 @@ fn datagram_send_recv() {
 }
 
 #[test]
+fn datagram_payload_limit_respects_peer_frame_size() {
+    // The path budget estimates a two-byte length even for smaller peer limits.
+    for (frame_size, payload_size) in [
+        (0, None),
+        (1, None),
+        (2, Some(0)),
+        (64, Some(61)),
+        (65, Some(62)),
+        (66, Some(63)),
+        (67, Some(64)),
+    ] {
+        let server = ServerConfig {
+            transport: Arc::new(TransportConfig {
+                datagram_receive_buffer_size: Some(frame_size),
+                ..TransportConfig::default()
+            }),
+            ..server_config()
+        };
+        let mut pair = Pair::new(Default::default(), server);
+        let (c, _) = pair.connect();
+        assert_eq!(pair.client_datagrams(c).max_size(), payload_size);
+    }
+}
+
+#[test]
 fn datagram_recv_buffer_overflow() {
     let _guard = subscribe();
     const PAYLOAD_WINDOW: usize = 100;
@@ -3581,7 +3605,7 @@ fn datagram_recv_buffer_overflow() {
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     assert_eq!(
         pair.client_conn_mut(client_ch).datagrams().max_size(),
-        Some(WINDOW - Datagram::SIZE_BOUND)
+        Some(WINDOW - 3)
     );
 
     const DATA1: &[u8] = &[0xAB; (PAYLOAD_WINDOW / 3) + 1];
