@@ -19,7 +19,9 @@ const HALF_BLOCK_ID_RANGE: u64 = BLOCK_ID_MODULUS / 2;
 const MAX_BLOCKS: usize = 32;
 const MAX_METADATA: usize = 256;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_WORK: usize = 8 * 1024 * 1024;
+const MAX_WORK: usize = 128 * 1024 * 1024;
+const SOURCE_OVERHEAD: usize = 64;
+const REPAIR_OVERHEAD: usize = 128;
 
 /// Statistics for FEC traffic and recovery, not network packet acknowledgments.
 #[derive(Default, Debug, Clone, Copy)]
@@ -43,6 +45,8 @@ pub struct FecStats {
 
 struct ReceiveBlock {
     deadline: Instant,
+    // Budget charge for the block, source slots, and stored symbols.
+    bytes: usize,
     sources: Vec<Option<Bytes>>,
     highest_source: Option<u64>,
     repair_bound: Option<u64>,
@@ -63,6 +67,12 @@ struct SentBlock {
     streams: Vec<StreamMeta>,
 }
 
+impl SentBlock {
+    fn bytes(&self) -> usize {
+        128 + self.streams.capacity() * size_of::<StreamMeta>()
+    }
+}
+
 pub(crate) struct Recovery {
     pub(crate) block: u64,
     pub(crate) payloads: Vec<Bytes>,
@@ -75,7 +85,10 @@ pub(crate) struct State {
     highest_receive_block: Option<u64>,
     send_deadline: Option<Instant>,
     sources: Vec<Bytes>,
+    source_bytes: usize,
     streams: Vec<StreamMeta>,
+    // Budget charge for pending repairs and the sent and receive block maps.
+    retained_bytes: usize,
     // Pending repairs retain their extended block sequence until sent.
     pending: VecDeque<(Instant, RepairSymbol)>,
     sent: BTreeMap<u64, SentBlock>,
@@ -97,7 +110,9 @@ impl State {
             highest_receive_block: None,
             send_deadline: None,
             sources: Vec::new(),
+            source_bytes: 0,
             streams: Vec::new(),
+            retained_bytes: 0,
             pending: VecDeque::new(),
             sent: BTreeMap::new(),
             receive: BTreeMap::new(),
@@ -132,9 +147,10 @@ impl State {
         if data.is_empty() {
             return None;
         }
+        let source_bytes = data.len() + SOURCE_OVERHEAD;
         if self
             .bytes()
-            .saturating_add(data.len() + 64 + 2 * size_of_val(streams))
+            .saturating_add(source_bytes + 2 * size_of_val(streams))
             > MAX_BYTES
         {
             self.stats.evicted += 1;
@@ -145,6 +161,7 @@ impl State {
             block: self.next_block & MAX_FEC_BLOCK,
         };
         self.sources.push(Bytes::copy_from_slice(data));
+        self.source_bytes += source_bytes;
         self.streams.extend_from_slice(streams);
         self.stats.sources_tx += 1;
         self.send_deadline
@@ -171,9 +188,10 @@ impl State {
         let count = (k_eff * usize::from(config.n - k)).div_ceil(k as usize);
         let width = self.sources.iter().map(Bytes::len).max().unwrap();
         let cost = count * k_eff * (width + 32);
+        let repair_bytes = count * (width + REPAIR_OVERHEAD);
         if cost <= self.work
             && self.pending.len() + count <= MAX_METADATA
-            && self.bytes() + count * (width + 128) <= MAX_BYTES
+            && self.bytes() + repair_bytes <= MAX_BYTES
         {
             self.work -= cost;
             let deadline = now.checked_add(config.lifetime()).unwrap_or(now);
@@ -191,23 +209,24 @@ impl State {
                     },
                 ));
             }
+            self.retained_bytes += repair_bytes;
             if !self.streams.is_empty() {
                 if self.sent.len() == MAX_METADATA {
-                    self.sent.pop_first();
+                    self.retained_bytes -= self.sent.pop_first().unwrap().1.bytes();
                 }
-                self.sent.insert(
-                    block,
-                    SentBlock {
-                        deadline,
-                        feedback_after: None,
-                        streams: std::mem::take(&mut self.streams),
-                    },
-                );
+                let entry = SentBlock {
+                    deadline,
+                    feedback_after: None,
+                    streams: std::mem::take(&mut self.streams),
+                };
+                self.retained_bytes += entry.bytes();
+                self.sent.insert(block, entry);
             }
         } else {
             self.stats.evicted += 1;
         }
         self.sources = Vec::new();
+        self.source_bytes = 0;
         self.streams = Vec::new();
     }
 
@@ -226,6 +245,7 @@ impl State {
             return None;
         }
         let (_, mut repair) = self.pending.pop_front()?;
+        self.retained_bytes -= repair.data.len() + REPAIR_OVERHEAD;
         if let Some(block) = self.sent.get_mut(&repair.block) {
             block.feedback_after.get_or_insert(largest_peer_pn);
         }
@@ -235,8 +255,18 @@ impl State {
     }
 
     pub(crate) fn discard_oversize(&mut self, capacity: usize) {
+        self.retain_pending(|_, repair| repair.size() <= capacity);
+    }
+
+    fn retain_pending(&mut self, mut keep: impl FnMut(Instant, &RepairSymbol) -> bool) {
         let before = self.pending.len();
-        self.pending.retain(|(_, x)| x.size() <= capacity);
+        self.pending.retain(|(deadline, repair)| {
+            let keep = keep(*deadline, repair);
+            if !keep {
+                self.retained_bytes -= repair.data.len() + REPAIR_OVERHEAD;
+            }
+            keep
+        });
         self.stats.evicted += (before - self.pending.len()) as u64;
     }
 
@@ -262,7 +292,9 @@ impl State {
                 .is_some_and(|after| block < BLOCK_ID_MODULUS || pn > after)
                 && now < b.deadline
         }) {
-            return Ok(self.sent.remove(&block).unwrap().streams);
+            let entry = self.sent.remove(&block).unwrap();
+            self.retained_bytes -= entry.bytes();
+            return Ok(entry.streams);
         }
         Ok(Vec::new())
     }
@@ -287,27 +319,7 @@ impl State {
     }
 
     fn bytes(&self) -> usize {
-        self.sources.iter().map(|s| s.len() + 64).sum::<usize>()
-            + self
-                .pending
-                .iter()
-                .map(|(_, r)| r.data.len() + 128)
-                .sum::<usize>()
-            + self.streams.capacity() * size_of::<StreamMeta>()
-            + self
-                .sent
-                .values()
-                .map(|b| b.streams.capacity() * size_of::<StreamMeta>() + 128)
-                .sum::<usize>()
-            + self
-                .receive
-                .values()
-                .map(|b| {
-                    256 + b.sources.len() * size_of::<Option<Bytes>>()
-                        + b.sources.iter().flatten().map(Bytes::len).sum::<usize>()
-                        + b.repairs.values().map(|d| d.len() + 128).sum::<usize>()
-                })
-                .sum::<usize>()
+        self.retained_bytes + self.source_bytes + self.streams.capacity() * size_of::<StreamMeta>()
     }
 
     fn extend_receive_block(&mut self, wire_block: u64) -> Option<u64> {
@@ -328,13 +340,21 @@ impl State {
     }
 
     fn retire(&mut self, id: u64) {
-        self.receive.remove(&id);
+        if let Some(block) = self.receive.remove(&id) {
+            self.retained_bytes -= block.bytes;
+        }
         if id >= self.floor {
             self.retired.insert(id);
         }
         if self.retired.len() > MAX_METADATA {
             self.floor = self.retired.pop_first().unwrap() + 1;
-            self.receive.retain(|&id, _| id >= self.floor);
+            self.receive.retain(|&id, block| {
+                let keep = id >= self.floor;
+                if !keep {
+                    self.retained_bytes -= block.bytes;
+                }
+                keep
+            });
         }
     }
 
@@ -343,26 +363,29 @@ impl State {
             return false;
         }
         let exists = self.receive.contains_key(&id);
-        let overhead = if exists {
-            128
+        let block_bytes = if exists {
+            0
         } else {
-            256 + config.k as usize * size_of::<Option<Bytes>>() + 128
+            256 + config.k as usize * size_of::<Option<Bytes>>()
         };
         if (!exists && self.receive.len() >= MAX_BLOCKS)
-            || self.bytes() + extra + overhead > MAX_BYTES
+            || self.bytes() + extra + block_bytes + REPAIR_OVERHEAD > MAX_BYTES
         {
             self.retire(id);
             self.stats.evicted += 1;
             return false;
         }
-        let deadline = now.checked_add(config.lifetime()).unwrap_or(now);
-        self.receive.entry(id).or_insert_with(|| ReceiveBlock {
-            deadline,
-            sources: vec![None; config.k as usize],
-            highest_source: None,
-            repair_bound: None,
-            k_eff: None,
-            repairs: BTreeMap::new(),
+        self.receive.entry(id).or_insert_with(|| {
+            self.retained_bytes += block_bytes;
+            ReceiveBlock {
+                deadline: now.checked_add(config.lifetime()).unwrap_or(now),
+                bytes: block_bytes,
+                sources: vec![None; config.k as usize],
+                highest_source: None,
+                repair_bound: None,
+                k_eff: None,
+                repairs: BTreeMap::new(),
+            }
         });
         true
     }
@@ -417,6 +440,8 @@ impl State {
         let b = self.receive.get_mut(&block).unwrap();
         b.highest_source = Some(pn.max(b.highest_source.unwrap_or(0)));
         b.sources[i] = Some(Bytes::copy_from_slice(&data));
+        b.bytes += data.len();
+        self.retained_bytes += data.len();
         Ok((false, self.try_recover(block, config.k)))
     }
 
@@ -472,11 +497,12 @@ impl State {
                     return Err(invalid("conflicting FEC repair"));
                 }
                 if symbol.data.len() < existing.len() {
-                    self.receive
-                        .get_mut(&block)
-                        .unwrap()
-                        .repairs
+                    let freed = existing.len() - symbol.data.len();
+                    let b = self.receive.get_mut(&block).unwrap();
+                    b.repairs
                         .insert(symbol.index, Bytes::copy_from_slice(&symbol.data));
+                    b.bytes -= freed;
+                    self.retained_bytes -= freed;
                 }
                 return Ok(None);
             }
@@ -489,6 +515,9 @@ impl State {
         b.repair_bound = Some(pn.min(b.repair_bound.unwrap_or(pn)));
         b.repairs
             .insert(symbol.index, Bytes::copy_from_slice(&symbol.data));
+        let bytes = symbol.data.len() + REPAIR_OVERHEAD;
+        b.bytes += bytes;
+        self.retained_bytes += bytes;
         Ok(self.try_recover(block, config.k))
     }
 
@@ -539,15 +568,20 @@ impl State {
     }
 
     pub(crate) fn expire(&mut self, now: Instant) {
-        let before = self.pending.len();
-        self.pending.retain(|(t, repair)| {
-            *t > now && self.next_block - repair.block <= HALF_BLOCK_ID_RANGE
+        let next_block = self.next_block;
+        self.retain_pending(|t, repair| {
+            t > now && next_block - repair.block <= HALF_BLOCK_ID_RANGE
         });
-        self.stats.evicted += (before - self.pending.len()) as u64;
         self.feedback.retain(|(t, block)| {
             *t > now && self.highest_receive_block.unwrap_or(*block) - block < HALF_BLOCK_ID_RANGE
         });
-        self.sent.retain(|_, b| b.deadline > now);
+        self.sent.retain(|_, b| {
+            let keep = b.deadline > now;
+            if !keep {
+                self.retained_bytes -= b.bytes();
+            }
+            keep
+        });
         let expired: Vec<_> = self
             .receive
             .iter()

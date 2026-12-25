@@ -9,6 +9,99 @@ fn state(n: u8, k: u8, ms: u64) -> State {
     })
 }
 
+// Recount independently using the original budget formula.
+fn check_bytes(state: &State) -> usize {
+    let sources = state.sources.iter().map(|s| s.len() + 64).sum::<usize>();
+    let streams = state.streams.capacity() * size_of::<StreamMeta>();
+    let pending = state
+        .pending
+        .iter()
+        .map(|(_, repair)| repair.data.len() + 128)
+        .sum::<usize>();
+    let sent = state
+        .sent
+        .values()
+        .map(|block| 128 + block.streams.capacity() * size_of::<StreamMeta>())
+        .sum::<usize>();
+    let receive = state
+        .receive
+        .values()
+        .map(|block| {
+            let bytes = 256
+                + block.sources.len() * size_of::<Option<Bytes>>()
+                + block
+                    .sources
+                    .iter()
+                    .flatten()
+                    .map(Bytes::len)
+                    .sum::<usize>()
+                + block.repairs.values().map(|d| d.len() + 128).sum::<usize>();
+            assert_eq!(block.bytes, bytes);
+            bytes
+        })
+        .sum::<usize>();
+    let total = sources + streams + pending + sent + receive;
+    assert_eq!(state.bytes(), total);
+    total
+}
+
+#[test]
+fn transmit_byte_accounting_tracks_removals() {
+    let now = Instant::now();
+    let mut tx = state(3, 1, 0);
+    let stream = StreamMeta {
+        id: StreamId::new(Side::Client, Dir::Uni, 0),
+        offsets: 0..1,
+        fin: false,
+    };
+    for block in 0..=MAX_METADATA as u64 {
+        let id = tx
+            .protect(now, b"a", std::slice::from_ref(&stream))
+            .unwrap();
+        assert_eq!(id.block, block);
+        let before = check_bytes(&tx);
+        tx.pop_repair(1200, 0).unwrap();
+        assert_eq!(check_bytes(&tx), before - 129);
+        tx.discard_oversize(0);
+        assert_eq!(check_bytes(&tx), before - 258);
+    }
+    assert_eq!(tx.sent.len(), MAX_METADATA);
+    assert!(!tx.sent.contains_key(&0));
+    assert_eq!(tx.ack(now, 1, MAX_METADATA as u64).unwrap().len(), 1);
+    check_bytes(&tx);
+
+    tx.protect(now, b"a", &[stream]).unwrap();
+    assert!(tx.has_repair(1200));
+    tx.expire(now + Duration::from_secs(1));
+    assert_eq!(check_bytes(&tx), 0);
+}
+
+#[test]
+fn transmit_and_receive_share_byte_budget() {
+    let now = Instant::now();
+    let mut fec = state(3, 2, 10);
+    let repair = RepairSymbol {
+        k_eff: 2,
+        index: 2,
+        block: 0,
+        data: vec![0; MAX_BYTES - (256 + 2 * size_of::<Option<Bytes>>() + 128 + 65)].into(),
+    };
+    assert!(fec.repair(now, 2, repair).unwrap().is_none());
+    assert_eq!(check_bytes(&fec), MAX_BYTES - 65);
+    assert!(fec.protect(now, b"a", &[]).is_some());
+    assert_eq!(check_bytes(&fec), MAX_BYTES);
+    assert!(fec.protect(now, b"b", &[]).is_none());
+    assert_eq!(check_bytes(&fec), MAX_BYTES);
+
+    // Sealing also fails while the source is charged, then releases its charge.
+    fec.expire(now + Duration::from_millis(10));
+    assert!(fec.pending.is_empty());
+    assert_eq!(fec.stats.evicted, 2);
+    assert_eq!(check_bytes(&fec), MAX_BYTES - 65);
+    fec.expire(now + Duration::from_secs(1));
+    assert_eq!(check_bytes(&fec), 0);
+}
+
 #[test]
 fn shortened_timer_and_punctured_recovery() {
     let now = Instant::now();
@@ -31,8 +124,11 @@ fn shortened_timer_and_punctured_recovery() {
         ..p.clone()
     };
     assert!(rx.repair(now, 6, repair(7)).unwrap().is_none());
+    let bytes = check_bytes(&rx);
     assert!(rx.repair(now, 6, repair(7)).unwrap().is_none());
+    assert_eq!(check_bytes(&rx), bytes);
     let output = rx.repair(now, 5, repair(6)).unwrap().unwrap();
+    assert_eq!(check_bytes(&rx), 0);
     rx.queue_ack(now, output.block);
     assert_eq!(rx.pop_ack(), Some(first.block));
     assert_eq!(
@@ -83,7 +179,9 @@ fn repairs_with_different_tail_padding_recover_in_either_order() {
 
     let mut rx = state(4, 2, 10);
     assert!(rx.repair(now, 5, repair(2, 6)).unwrap().is_none());
+    let bytes = check_bytes(&rx);
     assert!(rx.repair(now, 6, short).unwrap().is_none());
+    assert_eq!(check_bytes(&rx), bytes - 3);
     assert_eq!(rx.receive[&BLOCK_ID_MODULUS].repair_width(), Some(3));
     let recovered = rx.repair(now, 7, padded).unwrap().unwrap();
     assert_eq!(recovered.payloads, input);
@@ -144,11 +242,14 @@ fn malformed_bounds_and_eviction() {
             Bytes::from_static(b"a"),
         )
         .unwrap();
+        check_bytes(&rx);
     }
     assert!(rx.receive.len() <= MAX_BLOCKS);
     assert!(rx.retired.len() <= MAX_METADATA);
+    assert!(rx.floor > BLOCK_ID_MODULUS);
     rx.expire(now + Duration::from_secs(2));
     assert!(rx.receive.is_empty());
+    assert_eq!(check_bytes(&rx), 0);
 }
 
 #[test]
@@ -202,8 +303,10 @@ fn wrapped_block_feedback_ignores_earlier_generation() {
 
     // Skip the intervening blocks but keep the old ledger entry as a stress case.
     tx.next_block = MAX_FEC_BLOCK;
+    let bytes = check_bytes(&tx);
     tx.expire(now);
     assert!(!tx.has_repair(1200));
+    assert_eq!(check_bytes(&tx), bytes - 129);
     stream.offsets = 1..2;
     let last = tx.protect(now, b"b", &[stream.clone()]).unwrap();
     assert_eq!(last.block, MAX_FEC_BLOCK);
@@ -290,6 +393,7 @@ fn feedback_ignores_open_duplicate_unknown_and_expired_blocks() {
     let source = tx
         .protect(now, b"fin", std::slice::from_ref(&stream))
         .unwrap();
+    check_bytes(&tx);
     assert!(tx.ack(now, 1, source.block).unwrap().is_empty());
     tx.expire(now + Duration::from_millis(1));
     assert!(tx.ack(now, 1, source.block).unwrap().is_empty());
