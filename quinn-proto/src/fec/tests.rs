@@ -47,6 +47,49 @@ fn shortened_timer_and_punctured_recovery() {
 }
 
 #[test]
+fn repairs_with_different_tail_padding_recover_in_either_order() {
+    let now = Instant::now();
+    let input = [Bytes::from_static(b"ab\0"), Bytes::from_static(b"xyz")];
+    let repair = |index, width| RepairSymbol {
+        k_eff: 2,
+        index,
+        block: 0,
+        data: codec::encode(2, index, &input, width),
+    };
+    let short = repair(2, 3);
+    let padded = repair(3, 6);
+    let mut invalid = padded.data.to_vec();
+    invalid[5] = 1;
+    let invalid = RepairSymbol {
+        data: invalid.into(),
+        ..padded.clone()
+    };
+
+    for (first, last) in [
+        (short.clone(), padded.clone()),
+        (padded.clone(), short.clone()),
+    ] {
+        let mut rx = state(4, 2, 10);
+        assert!(rx.repair(now, 5, first).unwrap().is_none());
+        let recovered = rx.repair(now, 6, last).unwrap().unwrap();
+        assert_eq!(recovered.payloads, input);
+    }
+
+    for (first, last) in [(short.clone(), invalid.clone()), (invalid, short.clone())] {
+        let mut rx = state(4, 2, 10);
+        assert!(rx.repair(now, 5, first).unwrap().is_none());
+        assert!(rx.repair(now, 6, last).is_err());
+    }
+
+    let mut rx = state(4, 2, 10);
+    assert!(rx.repair(now, 5, repair(2, 6)).unwrap().is_none());
+    assert!(rx.repair(now, 6, short).unwrap().is_none());
+    assert_eq!(rx.receive[&BLOCK_ID_MODULUS].repair_width(), Some(3));
+    let recovered = rx.repair(now, 7, padded).unwrap().unwrap();
+    assert_eq!(recovered.payloads, input);
+}
+
+#[test]
 fn normalized_cauchy_vectors_and_limits() {
     use hex_literal::hex;
     // Independent ShadowQUIC normalized Cauchy field arithmetic, with K=4 and row=5.

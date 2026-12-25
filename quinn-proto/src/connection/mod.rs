@@ -993,12 +993,7 @@ impl Connection {
             // path MTU.
             // Loss probes are the only packets for which we might grow `buf_capacity`
             // by less than `segment_size`.
-            // Keep optional full-MTU padding from increasing the parity width.
-            // Required padding is still handled above.
-            if pad_datagram_to_mtu
-                && !sent_frames.as_ref().is_some_and(|sent| sent.fec_source)
-                && buf_capacity >= datagram_start + segment_size
-            {
+            if pad_datagram_to_mtu && buf_capacity >= datagram_start + segment_size {
                 builder.pad_to(segment_size as u16);
             }
 
@@ -3573,7 +3568,6 @@ impl Connection {
             repair.encode(buf);
             self.stats.frame_tx.repair_symbol += 1;
             sent.non_retransmits = true;
-            sent.fec_repair = true;
             return sent;
         }
         let reserve = if is_1rtt {
@@ -4649,7 +4643,6 @@ struct SentFrames {
     non_retransmits: bool,
     requires_padding: bool,
     fec_source: bool,
-    fec_repair: bool,
 }
 
 impl SentFrames {
