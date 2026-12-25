@@ -497,14 +497,7 @@ impl Connection {
             fec.discard_oversize(capacity);
         }
         self.datagrams().drop_oversized();
-        // A GSO batch can force padding to its common segment size after frame
-        // selection. Keep potential terminal FEC frames in individual datagrams.
-        let terminal_fec = self.fec.as_ref().is_some_and(|f| {
-            f.has_repair(capacity)
-                || (f.reserve() != 0
-                    && (self.streams.can_send_stream_data() || !self.datagrams.outgoing.is_empty()))
-        });
-        let max_datagrams = if self.config.enable_segmentation_offload && !terminal_fec {
+        let max_datagrams = if self.config.enable_segmentation_offload {
             max_datagrams
         } else {
             1
