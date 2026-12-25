@@ -177,15 +177,17 @@ impl State {
         {
             self.work -= cost;
             let deadline = now.checked_add(config.lifetime()).unwrap_or(now);
-            for i in 0..count {
-                let index = k + i as u8;
+            for (i, data) in codec::encode_block(k, count, &self.sources, width)
+                .into_iter()
+                .enumerate()
+            {
                 self.pending.push_back((
                     deadline,
                     RepairSymbol {
                         k_eff: k_eff as u8,
-                        index,
+                        index: k + i as u8,
                         block,
-                        data: codec::encode(k, index, &self.sources, width),
+                        data,
                     },
                 ));
             }
