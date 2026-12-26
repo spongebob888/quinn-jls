@@ -4,6 +4,7 @@ use std::{
     num::ParseIntError,
     str::FromStr,
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -207,6 +208,34 @@ pub struct Opt {
     /// Starting guess for maximum UDP payload size
     #[clap(long, default_value = "1200")]
     pub initial_mtu: u16,
+    /// Enable ShadowQUIC FEC as systematic RS(N, K), e.g. `--fec 6,4`
+    #[clap(long, value_parser = parse_fec_dimensions)]
+    pub fec: Option<(u8, u8)>,
+    /// FEC block flush timeout in milliseconds; 0 seals each block immediately
+    #[clap(long = "fec-timeout", default_value = "30")]
+    pub fec_timeout_ms: u64,
+}
+
+impl Opt {
+    pub fn fec_config(&self) -> Option<quinn::FecConfig> {
+        let (n, k) = self.fec?;
+        Some(
+            quinn::FecConfig::new(n, k, Duration::from_millis(self.fec_timeout_ms))
+                .expect("validated by parse_fec_dimensions"),
+        )
+    }
+}
+
+fn parse_fec_dimensions(s: &str) -> Result<(u8, u8), String> {
+    let (n, k) = s
+        .split_once(',')
+        .ok_or_else(|| format!("expected N,K, got `{s}`"))?;
+    let n: u8 = n.trim().parse().map_err(|e| format!("invalid N: {e}"))?;
+    let k: u8 = k.trim().parse().map_err(|e| format!("invalid K: {e}"))?;
+    if k == 0 || k >= n {
+        return Err(format!("FEC requires 1 <= K < N <= 255, got {n},{k}"));
+    }
+    Ok((n, k))
 }
 
 fn parse_byte_size(s: &str) -> Result<u64, ParseIntError> {

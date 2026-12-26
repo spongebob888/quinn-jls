@@ -1,4 +1,6 @@
 //! ShadowQUIC FEC state, independent of packet acknowledgment and congestion state.
+#[cfg(test)]
+mod bench;
 mod codec;
 mod config;
 #[cfg(test)]

@@ -4,7 +4,8 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
+use bytes::Bytes;
 use clap::Parser;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use tokio::sync::Semaphore;
@@ -66,6 +67,23 @@ fn main() {
     server_thread.join().expect("server thread");
 }
 
+/// Both endpoints must arm FEC reception before either transmits protected
+/// packets, so exchange a readiness datagram before enabling transmission.
+async fn activate_fec(connection: &quinn::Connection, config: quinn::FecConfig) -> Result<()> {
+    connection.arm_fec_receive(config)?;
+    connection
+        .send_datagram(Bytes::from_static(b"fec-ready"))
+        .context("failed sending FEC readiness datagram")?;
+    ensure!(
+        connection.read_datagram().await? == Bytes::from_static(b"fec-ready"),
+        "FEC readiness mismatch"
+    );
+    connection
+        .enable_fec_transmit(config)
+        .context("failed enabling FEC transmission")?;
+    Ok(())
+}
+
 async fn server(endpoint: quinn::Endpoint, opt: Opt) -> Result<()> {
     let mut server_tasks = Vec::new();
 
@@ -73,6 +91,10 @@ async fn server(endpoint: quinn::Endpoint, opt: Opt) -> Result<()> {
     for _ in 0..opt.clients {
         let handshake = endpoint.accept().await.unwrap();
         let connection = handshake.await.context("handshake failed")?;
+
+        if let Some(fec) = opt.fec_config() {
+            activate_fec(&connection, fec).await?;
+        }
 
         server_tasks.push(tokio::spawn(async move {
             loop {
@@ -116,6 +138,10 @@ async fn client(
     opt: Opt,
 ) -> Result<ClientStats> {
     let (endpoint, connection) = connect_client(server_addr, server_cert, opt).await?;
+
+    if let Some(fec) = opt.fec_config() {
+        activate_fec(&connection, fec).await?;
+    }
 
     let start = Instant::now();
 
