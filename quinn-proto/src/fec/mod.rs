@@ -187,7 +187,7 @@ impl State {
         self.next_block += 1;
         let k = config.k;
         let k_eff = self.sources.len();
-        let count = (k_eff * usize::from(config.n - k)).div_ceil(k as usize);
+        let count = config.repair_count(k_eff);
         let width = self.sources.iter().map(Bytes::len).max().unwrap();
         let cost = count * k_eff * (width + 32);
         let repair_bytes = count * (width + REPAIR_OVERHEAD);

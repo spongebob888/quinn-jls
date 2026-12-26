@@ -143,6 +143,36 @@ fn shortened_timer_and_punctured_recovery() {
 }
 
 #[test]
+fn puncturing_at_seal_preserves_pending_repairs_and_symbol_ids() {
+    let now = Instant::now();
+    let mut tx = state(10, 4, 10);
+    let config = tx.config.tx.unwrap();
+    for input in [b"a", b"b", b"c", b"d", b"e", b"f"] {
+        tx.protect(now, input, &[]).unwrap();
+    }
+    assert_eq!(tx.pending.len(), 6);
+    tx.config
+        .merge(DirectionalConfig {
+            tx: Some(config.with_repair_symbols(Some(3)).unwrap()),
+            rx: None,
+        })
+        .unwrap();
+    tx.expire(now + Duration::from_millis(10));
+
+    // The full block keeps six repairs. The shortened block sends ceil(2 * 3 / 4) = 2.
+    for (block, k_eff, indexes) in [(0, 4, 4..10), (1, 2, 4..6)] {
+        for index in indexes {
+            let repair = tx.pop_repair(1200, 0).unwrap();
+            assert_eq!(
+                (repair.block, repair.k_eff, repair.index),
+                (block, k_eff, index)
+            );
+        }
+    }
+    assert!(!tx.has_repair(1200));
+}
+
+#[test]
 fn repairs_with_different_tail_padding_recover_in_either_order() {
     let now = Instant::now();
     let input = [Bytes::from_static(b"ab\0"), Bytes::from_static(b"xyz")];

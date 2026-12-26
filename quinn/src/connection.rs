@@ -673,8 +673,12 @@ impl Connection {
     }
 
     /// Enable ShadowQUIC FEC transmission after the application confirms that the peer
-    /// has armed reception with the same parameters. The transmit parameters are independent
-    /// of the local receive parameters.
+    /// has armed reception with the same Reed–Solomon parameters. The transmit parameters are
+    /// independent of the local receive parameters.
+    ///
+    /// After activation, call again with the same configuration except for the transmit repair
+    /// symbol count (see [`crate::FecConfig::with_repair_symbols`]). The new count applies when
+    /// sealing the current and subsequent blocks; already queued repairs are unchanged.
     ///
     /// Queued DATAGRAMs that exceed the new send limit are discarded.
     pub fn enable_fec_transmit(&self, config: crate::FecConfig) -> Result<(), crate::FecError> {

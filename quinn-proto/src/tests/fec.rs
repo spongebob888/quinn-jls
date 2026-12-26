@@ -176,6 +176,47 @@ fn fec_activation_requires_established_connection_and_is_directional() {
 }
 
 #[test]
+fn fec_transmit_repair_count_can_change_without_rearming_peer() {
+    let mut pair = Pair::default();
+    let (c, s) = pair.connect();
+    let fec = FecConfig::new(4, 1, Duration::ZERO).unwrap();
+    assert_eq!(
+        fec.with_repair_symbols(Some(0)),
+        Err(FecError::InvalidRepairCount)
+    );
+    assert_eq!(
+        fec.with_repair_symbols(Some(4)),
+        Err(FecError::InvalidRepairCount)
+    );
+    let punctured = fec.with_repair_symbols(Some(1)).unwrap();
+    // The peer's local repair count is irrelevant when it is receiving.
+    pair.server_conn_mut(s).arm_fec_receive(punctured).unwrap();
+
+    for (config, expected_repairs) in [
+        (fec.with_repair_symbols(Some(3)).unwrap(), 3),
+        (punctured, 1),
+        (punctured.with_repair_symbols(None).unwrap(), 3),
+    ] {
+        let before_rx = pair.server_conn_mut(s).stats().fec.repairs_rx;
+        let client = pair.client_conn_mut(c);
+        client.enable_fec_transmit(config).unwrap();
+        let before_tx = client.stats().fec.repairs_tx;
+        let data = Bytes::from_static(b"punctured");
+        client.datagrams().send(data.clone(), false).unwrap();
+        pair.drive();
+        assert_eq!(
+            pair.client_conn_mut(c).stats().fec.repairs_tx - before_tx,
+            expected_repairs
+        );
+        assert_eq!(
+            pair.server_conn_mut(s).stats().fec.repairs_rx - before_rx,
+            expected_repairs
+        );
+        assert_eq!(pair.server_datagrams(s).recv(), Some(data));
+    }
+}
+
+#[test]
 fn fec_stream_fin_and_fallback() {
     let _guard = subscribe();
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
