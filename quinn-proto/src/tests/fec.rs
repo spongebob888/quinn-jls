@@ -376,9 +376,9 @@ fn fec_datagram_uses_exact_frame_budget() {
     pair.client_conn_mut(c)
         .enable_fec_transmit(config())
         .unwrap();
-    // The limit budgets for a four-byte packet number, so use one to test the exact fit.
-    pair.client_conn_mut(c)
-        .test_set_next_packet_number_delta(1 << 23);
+    // The limit budgets for a four-byte packet number; PN sizing is absolute, so use a
+    // four-byte packet number to test the exact fit.
+    pair.client_conn_mut(c).test_set_next_packet_number(1 << 24);
     let max_size = pair.client_datagrams(c).max_size().unwrap();
     let data = Bytes::from(vec![1; max_size]);
     pair.client_datagrams(c).send(data.clone(), false).unwrap();
@@ -400,7 +400,7 @@ fn fec_datagram_uses_exact_frame_budget() {
 #[test]
 fn fec_repair_uses_actual_packet_number_length() {
     const MTU: u16 = 1400;
-    for (delta, repair_fits) in [(126, true), (127, false)] {
+    for (number, repair_fits) in [(254, true), (255, false)] {
         let mut transport = TransportConfig::default();
         transport
             .initial_mtu(MTU)
@@ -414,8 +414,9 @@ fn fec_repair_uses_actual_packet_number_length() {
         let conn = pair.client_conn_mut(c);
         conn.enable_fec_transmit(FecConfig::new(2, 1, Duration::ZERO).unwrap())
             .unwrap();
-        // With no intervening ACK, the repair needs a two-byte packet number at delta 128.
-        conn.test_set_next_packet_number_delta(delta);
+        // PN sizing is absolute: the repair needs a two-byte packet number once its PN
+        // reaches 256, shrinking the capacity by a byte.
+        conn.test_set_next_packet_number(number);
         // Fill a packet with two DATAGRAM frames. The one-byte packet number saves
         // three bytes relative to the public limit, making room for the second frame header.
         let payload = conn.datagrams().max_size().unwrap();

@@ -686,8 +686,11 @@ pub(crate) enum PacketNumber {
 }
 
 impl PacketNumber {
-    pub(crate) fn new(n: u64, largest_acked: u64) -> Self {
-        let range = (n - largest_acked) * 2;
+    pub(crate) fn new(n: u64, _largest_acked: u64) -> Self {
+        // let range = (n - largest_acked) * 2;
+        // This caused PN length fluctuations, affects FEC
+        // Force non-decreasing packet numbers
+        let range = n;
         if range < 1 << 8 {
             Self::U8(n as u8)
         } else if range < 1 << 16 {

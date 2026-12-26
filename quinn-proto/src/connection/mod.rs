@@ -3861,9 +3861,8 @@ impl Connection {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_set_next_packet_number_delta(&mut self, delta: u64) {
-        let space = &mut self.spaces[SpaceId::Data];
-        space.next_packet_number = space.largest_acked_packet.unwrap_or(0) + delta;
+    pub(crate) fn test_set_next_packet_number(&mut self, number: u64) {
+        self.spaces[SpaceId::Data].next_packet_number = number;
     }
 
     #[cfg(test)]
