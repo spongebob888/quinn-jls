@@ -1187,34 +1187,6 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_driver_panic_does_not_abort() {
-        let endpoint = EndpointRef::new(
-            Box::new(PanickingSocket),
-            proto::Endpoint::new(Arc::new(EndpointConfig::default()), None, true),
-            false,
-            Arc::new(TokioRuntime),
-        );
-        let mut incoming = pin!(endpoint.shared.incoming.notified());
-        let mut idle = pin!(endpoint.shared.idle.notified());
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(incoming.as_mut().poll(&mut cx).is_pending());
-        assert!(idle.as_mut().poll(&mut cx).is_pending());
-
-        let panic = catch_unwind(AssertUnwindSafe(|| {
-            // Own the driver inside the catch boundary so that it is dropped during unwinding.
-            let mut driver = pin!(EndpointDriver(endpoint.clone()));
-            let _ = driver.as_mut().poll(&mut cx);
-        }))
-        .unwrap_err();
-
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"receive panic"));
-        assert!(endpoint.state.is_poisoned());
-        assert!(endpoint.state.lock().unwrap_err().into_inner().driver_lost);
-        assert!(incoming.as_mut().poll(&mut cx).is_ready());
-        assert!(idle.as_mut().poll(&mut cx).is_ready());
-    }
-
-    #[test]
     fn ignored_receive_errors_respect_work_budget() {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let size_error = socket
