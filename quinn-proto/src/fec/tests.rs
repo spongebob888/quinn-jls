@@ -182,7 +182,7 @@ fn repairs_with_different_tail_padding_recover_in_either_order() {
     let bytes = check_bytes(&rx);
     assert!(rx.repair(now, 6, short).unwrap().is_none());
     assert_eq!(check_bytes(&rx), bytes - 3);
-    assert_eq!(rx.receive[&BLOCK_ID_MODULUS].repair_width(), Some(3));
+    assert_eq!(rx.receive[&0].repair_width(), Some(3));
     let recovered = rx.repair(now, 7, padded).unwrap().unwrap();
     assert_eq!(recovered.payloads, input);
 }
@@ -246,7 +246,7 @@ fn malformed_bounds_and_eviction() {
     }
     assert!(rx.receive.len() <= MAX_BLOCKS);
     assert!(rx.retired.len() <= MAX_METADATA);
-    assert!(rx.floor > BLOCK_ID_MODULUS);
+    assert!(rx.floor > 0);
     rx.expire(now + Duration::from_secs(2));
     assert!(rx.receive.is_empty());
     assert_eq!(check_bytes(&rx), 0);
@@ -328,6 +328,20 @@ fn wrapped_block_feedback_ignores_earlier_generation() {
 }
 
 #[test]
+fn block_id_reconstruction_boundaries() {
+    let mut rx = state(2, 1, 0);
+    assert_eq!(rx.extend_receive_block(0), 0);
+    assert_eq!(rx.extend_receive_block(HALF_BLOCK_ID_RANGE), 1 << 31);
+    assert_eq!(rx.extend_receive_block(0), 1 << 32);
+    assert_eq!(rx.extend_receive_block(MAX_FEC_BLOCK), (1 << 32) - 1);
+    assert_eq!(rx.highest_receive_block, 1 << 32);
+    assert_eq!(rx.extend_receive_block(1), (1 << 32) + 1);
+
+    assert_eq!(reconstruct_block_id(MAX_FEC_BLOCK, 0), (1 << 32) - 1);
+    assert_eq!(reconstruct_block_id(0, u64::MAX), u64::MAX - MAX_FEC_BLOCK);
+}
+
+#[test]
 fn receive_blocks_and_late_originals_across_wrap() {
     let now = Instant::now();
     let mut rx = state(2, 1, 0);
@@ -339,6 +353,7 @@ fn receive_blocks_and_late_originals_across_wrap() {
         data: Bytes::from_static(data),
     };
     let old = rx.repair(now, 2, repair(0, b"old")).unwrap().unwrap();
+    assert_eq!(old.block, 0);
     rx.queue_ack(now, old.block);
     for block in std::iter::once(HALF_BLOCK_ID_RANGE - 1)
         .chain(MAX_FEC_BLOCK - MAX_METADATA as u64..MAX_FEC_BLOCK)

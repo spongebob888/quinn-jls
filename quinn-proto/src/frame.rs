@@ -307,7 +307,7 @@ pub(crate) struct SourceSymbolId {
     pub block: u64,
 }
 impl SourceSymbolId {
-    pub(crate) const SIZE: usize = 8;
+    pub(crate) const SIZE: usize = 7;
 
     pub(crate) fn encode(&self, out: &mut impl BufMut) {
         out.write(FrameType::SRC_SYMBOL_ID);
@@ -324,7 +324,7 @@ pub(crate) struct RepairSymbol {
     pub data: Bytes,
 }
 impl RepairSymbol {
-    pub(crate) const HEADER_SIZE: usize = 8;
+    pub(crate) const HEADER_SIZE: usize = 7;
 
     pub(crate) fn size(&self) -> usize {
         Self::HEADER_SIZE + self.data.len()
@@ -339,8 +339,8 @@ impl RepairSymbol {
     }
 }
 
-pub(crate) const REPAIR_ACK_SIZE: usize = 7;
-pub(crate) const MAX_FEC_BLOCK: u64 = (1 << 40) - 1;
+pub(crate) const REPAIR_ACK_SIZE: usize = 6;
+pub(crate) const MAX_FEC_BLOCK: u64 = u32::MAX as u64;
 
 pub(crate) fn encode_repair_ack(out: &mut impl BufMut, block: u64) {
     out.write(FrameType::REPAIR_ACK);
@@ -349,14 +349,14 @@ pub(crate) fn encode_repair_ack(out: &mut impl BufMut, block: u64) {
 
 fn put_block(out: &mut impl BufMut, block: u64) {
     debug_assert!(block <= MAX_FEC_BLOCK);
-    out.put_slice(&block.to_be_bytes()[3..]);
+    out.put_u32(block as u32);
 }
 
 fn get_block(input: &mut Bytes) -> Result<u64, IterErr> {
-    if input.remaining() < 5 {
+    if input.remaining() < size_of::<u32>() {
         return Err(IterErr::Malformed);
     }
-    Ok(input.get_uint(5))
+    Ok(u64::from(input.get_u32()))
 }
 
 #[derive(Clone, Debug)]
@@ -1276,10 +1276,11 @@ mod test {
         let mut buf = Vec::new();
         let id = SourceSymbolId {
             index: 7,
-            block: 0x0102030405,
+            block: 0x01020304,
         };
         id.encode(&mut buf);
-        assert_eq!(buf, hex!("7f01 07 0102030405"));
+        assert_eq!(buf, hex!("7f01 07 01020304"));
+        assert_eq!(buf.len(), SourceSymbolId::SIZE);
         assert_matches!(&frames(buf.clone())[0], Frame::SourceSymbolId(x) if *x == id);
         buf.extend_from_slice(&[0, 0]);
         assert_matches!(
@@ -1291,15 +1292,17 @@ mod test {
 
         let repair = RepairSymbol {
             k_eff: 2,
-            block: 0x0102030405,
+            block: 0x01020304,
             index: 8,
             data: Bytes::from_static(b"abc\0"),
         };
         let mut buf = Vec::new();
         repair.encode(&mut buf);
-        assert_eq!(buf, hex!("3d 02 08 0102030405 61626300"));
+        assert_eq!(buf, hex!("3d 02 08 01020304 61626300"));
         assert_eq!(buf.len(), repair.size());
-        assert_matches!(&frames(buf.clone())[0], Frame::RepairSymbol(x) if x.data == repair.data);
+        assert_matches!(&frames(buf.clone())[0], Frame::RepairSymbol(x)
+            if x.block == repair.block && x.k_eff == repair.k_eff && x.index == repair.index
+                && x.data == repair.data);
         for end in 1..=RepairSymbol::HEADER_SIZE {
             assert!(
                 Iter::new(Bytes::copy_from_slice(&buf[..end]))
@@ -1311,7 +1314,8 @@ mod test {
         }
         let mut buf = Vec::new();
         encode_repair_ack(&mut buf, MAX_FEC_BLOCK);
-        assert_eq!(buf, hex!("7f02 ffffffffff"));
+        assert_eq!(buf, hex!("7f02 ffffffff"));
+        assert_eq!(buf.len(), REPAIR_ACK_SIZE);
         buf.push(1);
         let parsed = frames(buf);
         assert_matches!(

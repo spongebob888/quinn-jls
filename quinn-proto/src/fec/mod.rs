@@ -82,9 +82,9 @@ pub(crate) struct Recovery {
 
 pub(crate) struct State {
     pub(crate) config: DirectionalConfig,
-    // Internal block sequences are extended beyond the 40-bit wire IDs.
+    // Internal block sequences are extended beyond the 32-bit wire IDs.
     next_block: u64,
-    highest_receive_block: Option<u64>,
+    highest_receive_block: u64,
     send_deadline: Option<Instant>,
     sources: Vec<Bytes>,
     source_bytes: usize,
@@ -109,7 +109,7 @@ impl State {
         Self {
             config,
             next_block: 0,
-            highest_receive_block: None,
+            highest_receive_block: 0,
             send_deadline: None,
             sources: Vec::new(),
             source_bytes: 0,
@@ -284,10 +284,9 @@ impl State {
         let Some(last) = self.next_block.checked_sub(1) else {
             return Ok(Vec::new());
         };
-        // Resolve to the most recent sealed block with this wire ID.
-        let Some(block) = last.checked_sub(last.wrapping_sub(wire_block) & MAX_FEC_BLOCK) else {
-            return Ok(Vec::new());
-        };
+        // Feedback refers to the local transmit sequence, not the peer's source blocks.
+        // Use the last sealed block as the reference, even if feedback has been sparse.
+        let block = reconstruct_block_id(wire_block, last);
         if self.sent.get(&block).is_some_and(|b| {
             // An old, reordered ACK must not acknowledge a newer use of the same ID.
             b.feedback_after
@@ -324,21 +323,10 @@ impl State {
         self.retained_bytes + self.source_bytes + self.streams.capacity() * size_of::<StreamMeta>()
     }
 
-    fn extend_receive_block(&mut self, wire_block: u64) -> Option<u64> {
-        let block = if let Some(highest) = self.highest_receive_block {
-            // Choose the closest generation. Exactly half a cycle is ambiguous.
-            let forward = wire_block.wrapping_sub(highest) & MAX_FEC_BLOCK;
-            match forward.cmp(&HALF_BLOCK_ID_RANGE) {
-                std::cmp::Ordering::Less => highest + forward,
-                std::cmp::Ordering::Equal => return None,
-                std::cmp::Ordering::Greater => highest.checked_sub(BLOCK_ID_MODULUS - forward)?,
-            }
-        } else {
-            // Leave room for reordering across a wrap when the first packet carries a low ID.
-            BLOCK_ID_MODULUS + wire_block
-        };
-        self.highest_receive_block = Some(block.max(self.highest_receive_block.unwrap_or(0)));
-        Some(block)
+    fn extend_receive_block(&mut self, wire_block: u64) -> u64 {
+        let block = reconstruct_block_id(wire_block, self.highest_receive_block);
+        self.highest_receive_block = self.highest_receive_block.max(block);
+        block
     }
 
     fn retire(&mut self, id: u64) {
@@ -411,9 +399,7 @@ impl State {
         if i >= config.k as usize {
             return Err(invalid("invalid FEC source ID"));
         }
-        let Some(block) = self.extend_receive_block(id.block) else {
-            return Ok((false, None));
-        };
+        let block = self.extend_receive_block(id.block);
         if let Some((bound, mask)) = self.recovered.get(&block)
             && mask[i / 64] & (1 << (i % 64)) != 0
         {
@@ -465,9 +451,7 @@ impl State {
         {
             return Err(invalid("invalid FEC repair dimensions"));
         }
-        let Some(block) = self.extend_receive_block(symbol.block) else {
-            return Ok(None);
-        };
+        let block = self.extend_receive_block(symbol.block);
         if let Some(b) = self.receive.get(&block) {
             if b.k_eff.is_some_and(|k| k != k_eff)
                 || b.highest_source.is_some_and(|s| s >= pn)
@@ -575,7 +559,7 @@ impl State {
             t > now && next_block - repair.block <= HALF_BLOCK_ID_RANGE
         });
         self.feedback.retain(|(t, block)| {
-            *t > now && self.highest_receive_block.unwrap_or(*block) - block < HALF_BLOCK_ID_RANGE
+            *t > now && self.highest_receive_block - block < HALF_BLOCK_ID_RANGE
         });
         self.sent.retain(|_, b| {
             let keep = b.deadline > now;
@@ -597,6 +581,23 @@ impl State {
         if self.send_deadline.is_some_and(|t| t <= now) {
             self.seal(now);
         }
+    }
+}
+
+// Choose the closest generation, breaking half-window ties toward the larger ID.
+fn reconstruct_block_id(wire_block: u64, largest: u64) -> u64 {
+    let candidate = (largest & !MAX_FEC_BLOCK) | wire_block;
+    if largest >= HALF_BLOCK_ID_RANGE
+        && candidate <= largest - HALF_BLOCK_ID_RANGE
+        && candidate <= u64::MAX - BLOCK_ID_MODULUS
+    {
+        candidate + BLOCK_ID_MODULUS
+    } else if candidate > largest.saturating_add(HALF_BLOCK_ID_RANGE)
+        && candidate >= BLOCK_ID_MODULUS
+    {
+        candidate - BLOCK_ID_MODULUS
+    } else {
+        candidate
     }
 }
 
