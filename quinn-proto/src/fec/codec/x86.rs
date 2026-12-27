@@ -220,7 +220,11 @@ pub(super) unsafe fn linear_comb_prefix_avx2<const ROWS: usize>(
         i += 64;
     }
 
-    if i + 32 <= len {
+    // Recompute the last vector from scratch if it overlaps bytes already written.
+    // Unlike multiply-XOR into an existing destination, this can overwrite them.
+    // Leave tails of at most three bytes (and prefixes shorter than 32) scalar.
+    while len >= 32 && len - i >= 4 {
+        i = i.min(len - 32);
         let mut acc = [_mm256_setzero_si256(); ROWS];
         for (inp, c) in inputs.iter().zip(coeffs) {
             if *c == [0u8; ROWS] {

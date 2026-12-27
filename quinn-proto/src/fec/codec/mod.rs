@@ -349,11 +349,17 @@ fn encode_rows_with_backend(
 }
 
 /// Invert an `m x m` matrix over `GF(256)` in row-major order.
-fn invert_matrix(m: usize, mat: &mut [u8]) -> Option<Vec<u8>> {
+fn invert_matrix(backend: Backend, m: usize, mat: &mut [u8]) -> Option<Vec<u8>> {
     let mut inv = vec![0u8; m * m];
+    let mat = &mut mat[..inv.len()];
     for i in 0..m {
         inv[i * m + i] = 1;
     }
+    let inv_backend = match backend {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        Backend::Avx2 if m >= 32 => Backend::Avx2,
+        _ => Backend::Scalar,
+    };
 
     for col in 0..m {
         let pivot = (col..m).find(|&r| mat[r * m + col] != 0)?;
@@ -363,26 +369,33 @@ fn invert_matrix(m: usize, mat: &mut [u8]) -> Option<Vec<u8>> {
                 inv.swap(col * m + c, pivot * m + c);
             }
         }
-        let scale = inverse(mat[col * m + col]);
+        let (mat_before, mat_from) = mat.split_at_mut(col * m);
+        let (pivot_row, mat_after) = mat_from.split_at_mut(m);
+        let (inv_before, inv_from) = inv.split_at_mut(col * m);
+        let (pivot_inv, inv_after) = inv_from.split_at_mut(m);
+
+        let pivot_row = &mut pivot_row[col..];
+        let mat_backend = if pivot_row.len() >= 32 {
+            inv_backend
+        } else {
+            Backend::Scalar
+        };
+        let scale = inverse(pivot_row[0]);
         if scale != 1 {
-            for c in col..m {
-                mat[col * m + c] = mul(scale, mat[col * m + c]);
-            }
-            for c in 0..m {
-                inv[col * m + c] = mul(scale, inv[col * m + c]);
-            }
+            scale_with_backend(mat_backend, pivot_row, scale);
+            scale_with_backend(inv_backend, pivot_inv, scale);
         }
-        for r in 0..m {
-            let factor = mat[r * m + col];
-            if r != col && factor != 0 {
-                for c in col..m {
-                    let v = mat[col * m + c];
-                    mat[r * m + c] ^= mul(factor, v);
-                }
-                for c in 0..m {
-                    let v = inv[col * m + c];
-                    inv[r * m + c] ^= mul(factor, v);
-                }
+        let mat_rows = mat_before
+            .chunks_exact_mut(m)
+            .chain(mat_after.chunks_exact_mut(m));
+        let inv_rows = inv_before
+            .chunks_exact_mut(m)
+            .chain(inv_after.chunks_exact_mut(m));
+        for (row, inv_row) in mat_rows.zip(inv_rows) {
+            let factor = row[col];
+            if factor != 0 {
+                add_with_backend(mat_backend, &mut row[col..], pivot_row, factor);
+                add_with_backend(inv_backend, inv_row, pivot_inv, factor);
             }
         }
     }
@@ -436,7 +449,7 @@ fn recover_with_backend<'a>(
                 mat.push(coeff(k, row, col_idx));
             }
         }
-        let inv = invert_matrix(m, &mut mat)?;
+        let inv = invert_matrix(backend, m, &mut mat)?;
 
         let p = present.len();
         let total_inputs = m + p;
@@ -646,6 +659,159 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn tiled_prefix_matches_polynomial_at_vector_boundaries() {
+        fn check_tile<const ROWS: usize>(backend: Backend, common_len: usize, width: usize) {
+            let lengths = if width == common_len {
+                [width; 4]
+            } else {
+                [common_len, width - 3, width, width]
+            };
+            let backing = lengths.map(|len| {
+                let mut data = vec![0xee; width + 2];
+                for (i, byte) in data[1..1 + len].iter_mut().enumerate() {
+                    *byte = (i * 37 + len * 73 + 0x5a) as u8;
+                }
+                data
+            });
+            let inputs = std::array::from_fn::<_, 4, _>(|i| &backing[i][1..1 + lengths[i]]);
+            let coeffs = [
+                std::array::from_fn(|r| [2, 0, 0x80, 0xff][r]),
+                [1; ROWS],
+                std::array::from_fn(|r| [0xff, 3, 1, 0][r]),
+                [0; ROWS],
+            ];
+            let mut outputs: [Vec<u8>; ROWS] = std::array::from_fn(|_| {
+                let mut data = vec![0xa5; width + 2];
+                data[1 + common_len..1 + width].fill(0);
+                data
+            });
+            dispatch_tile(
+                backend,
+                outputs.each_mut().map(|data| &mut data[1..1 + width]),
+                &inputs,
+                &coeffs,
+                common_len,
+                width,
+            );
+
+            for (r, output) in outputs.iter().enumerate() {
+                let mut expected = vec![0xa5; width + 2];
+                expected[1..1 + width].fill(0);
+                for (input, c) in inputs.iter().zip(&coeffs) {
+                    for (d, &s) in expected[1..1 + width].iter_mut().zip(*input) {
+                        *d ^= gf_mul_const(c[r], s);
+                    }
+                }
+                assert_eq!(
+                    output, &expected,
+                    "tile={ROWS}, prefix={common_len}, width={width}"
+                );
+            }
+        }
+
+        for backend in available_backends() {
+            for len in [
+                0, 1, 3, 4, 15, 31, 32, 33, 35, 36, 47, 63, 64, 65, 67, 68, 95, 96, 97, 99, 100,
+                127, 128, 129, 1400,
+            ] {
+                for width in [len, len + 23] {
+                    check_tile::<1>(backend, len, width);
+                    check_tile::<2>(backend, len, width);
+                    check_tile::<3>(backend, len, width);
+                    check_tile::<4>(backend, len, width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matrix_inversion_with_pivot_swap_and_singular_rows() {
+        for m in [31usize, 32, 33, 47, 65] {
+            let k = m as u8;
+            let mut original: Vec<_> = (0..m)
+                .flat_map(|r| {
+                    let row = k + if r < 2 { 1 - r } else { r } as u8;
+                    (0..m).map(move |c| coeff(k, row, c))
+                })
+                .collect();
+            // Row 1 is the all-ones repair row. Eliminate column 0 in row 0 to force a swap.
+            let (first, rest) = original.split_at_mut(m);
+            let factor = first[0];
+            for (d, &s) in first.iter_mut().zip(&rest[..m]) {
+                *d ^= gf_mul_const(factor, s);
+            }
+            assert_eq!(original[0], 0);
+            assert_ne!(original[m], 0);
+
+            for backend in available_backends() {
+                let mut mat = original.clone();
+                mat.push(0xa5);
+                let inv = invert_matrix(backend, m, &mut mat).unwrap();
+                for r in 0..m {
+                    for c in 0..m {
+                        let product = (0..m).fold(0, |acc, i| {
+                            acc ^ gf_mul_const(original[r * m + i], inv[i * m + c])
+                        });
+                        assert_eq!(product, u8::from(r == c), "m={m}, row={r}, col={c}");
+                        assert_eq!(mat[r * m + c], u8::from(r == c));
+                    }
+                }
+                assert_eq!(mat[m * m], 0xa5);
+
+                mat[..m * m].copy_from_slice(&original);
+                mat.copy_within(..m, (m - 1) * m);
+                assert!(invert_matrix(backend, m, &mut mat).is_none(), "m={m}");
+                assert_eq!(mat[m * m], 0xa5);
+            }
+        }
+    }
+
+    #[test]
+    fn recovers_47_losses_from_exact_width_repairs() {
+        let k = 50u8;
+        let width = 1400;
+        let sources: Vec<Bytes> = (0..k as usize)
+            .map(|i| {
+                let len = if i % 11 == 0 { width - 17 } else { width };
+                (0..len)
+                    .map(|j| (j * (i + 17) + i * 73 + 1) as u8)
+                    .collect::<Vec<_>>()
+                    .into()
+            })
+            .collect();
+        let partial: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, data)| [0, 19, 49].contains(&i).then(|| data.clone()))
+            .collect();
+        let repairs: Vec<_> = (k..k + 2 * 47)
+            .step_by(2)
+            .rev()
+            .map(|r| (r, ref_encode(k, r, &sources, width)))
+            .collect();
+        let expected: Vec<_> = sources
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| partial[*i].is_none())
+            .map(|(i, source)| {
+                let mut payload = source.to_vec();
+                payload.resize(width, 0);
+                (i, Bytes::from(payload))
+            })
+            .collect();
+        for backend in available_backends() {
+            let result = recover_with_backend(
+                backend,
+                k,
+                &partial,
+                repairs.iter().map(|(r, b)| (r, b)),
+                width,
+            );
+            assert_eq!(result.as_ref(), Some(&expected));
         }
     }
 
