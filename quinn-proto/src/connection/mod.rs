@@ -1370,7 +1370,8 @@ impl Connection {
 
     /// Arm this connection to receive ShadowQUIC FEC. The application must call this
     /// before signaling readiness to the peer. Only established 1-RTT is supported. The receive
-    /// parameters are independent of the local transmit parameters.
+    /// parameters are independent of the local transmit parameters. Source and repair frames
+    /// received before arming are ignored with a warning.
     pub fn arm_fec_receive(&mut self, config: crate::FecConfig) -> Result<(), crate::FecError> {
         self.configure_fec(crate::fec::DirectionalConfig {
             rx: Some(config),
@@ -3323,7 +3324,7 @@ impl Connection {
                 }
                 Frame::SourceSymbolId(_) => {
                     if source_end == 0 {
-                        return Err(TransportError::PROTOCOL_VIOLATION("inactive FEC source"));
+                        warn!("ignoring SRC_SYMBOL_ID before receive-side FEC is enabled");
                     }
                 }
                 Frame::RepairAck(block) => {
@@ -3335,11 +3336,11 @@ impl Connection {
                     }
                 }
                 Frame::RepairSymbol(symbol) => {
-                    let fec = self
-                        .fec
-                        .as_mut()
-                        .ok_or_else(|| TransportError::PROTOCOL_VIOLATION("inactive FEC repair"))?;
-                    recovered = fec.repair(now, number, symbol)?;
+                    if let Some(fec) = self.fec.as_mut().filter(|f| f.config.rx.is_some()) {
+                        recovered = fec.repair(now, number, symbol)?;
+                    } else {
+                        warn!("ignoring REPAIR_SYMBOL before receive-side FEC is enabled");
+                    }
                 }
                 Frame::Datagram(datagram) => {
                     // The transport parameter limits the encoded frame size, not its heap usage.

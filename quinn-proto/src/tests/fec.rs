@@ -176,6 +176,39 @@ fn fec_activation_requires_established_connection_and_is_directional() {
 }
 
 #[test]
+fn fec_source_and_repair_before_receive_is_armed() {
+    let _guard = subscribe();
+    for server_tx in [false, true] {
+        let mut pair = Pair::default();
+        let (c, s) = pair.connect();
+        let fec = FecConfig::new(2, 1, Duration::ZERO).unwrap();
+        pair.client_conn_mut(c).enable_fec_transmit(fec).unwrap();
+        if server_tx {
+            pair.server_conn_mut(s).enable_fec_transmit(fec).unwrap();
+        }
+
+        let early = Bytes::from_static(b"before arming");
+        pair.client_datagrams(c).send(early.clone(), false).unwrap();
+        pair.drive();
+        let stats = pair.server_conn_mut(s).stats();
+        assert_eq!(stats.frame_rx.source_symbol_id, 1);
+        assert_eq!(stats.frame_rx.repair_symbol, 1);
+        assert_eq!(stats.fec.sources_rx, 0);
+        assert_eq!(stats.fec.repairs_rx, 0);
+        assert_eq!(pair.server_datagrams(s).recv(), Some(early));
+
+        pair.server_conn_mut(s).arm_fec_receive(fec).unwrap();
+        let late = Bytes::from_static(b"after arming");
+        pair.client_datagrams(c).send(late.clone(), false).unwrap();
+        pair.drive();
+        let stats = pair.server_conn_mut(s).stats().fec;
+        assert_eq!(stats.sources_rx, 1);
+        assert_eq!(stats.repairs_rx, 1);
+        assert_eq!(pair.server_datagrams(s).recv(), Some(late));
+    }
+}
+
+#[test]
 fn fec_transmit_repair_count_can_change_without_rearming_peer() {
     let mut pair = Pair::default();
     let (c, s) = pair.connect();
