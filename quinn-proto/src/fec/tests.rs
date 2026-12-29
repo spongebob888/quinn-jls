@@ -457,3 +457,141 @@ fn feedback_ignores_open_duplicate_unknown_and_expired_blocks() {
             .is_empty()
     );
 }
+
+#[test]
+fn stream_meta_coalescing_merges_contiguous_ranges_only() {
+    let now = Instant::now();
+    let mut tx = state(6, 4, 10);
+    let s0 = StreamId::new(Side::Client, Dir::Uni, 0);
+    let s1 = StreamId::new(Side::Client, Dir::Uni, 1);
+
+    tx.protect(
+        now,
+        b"p0",
+        &[StreamMeta {
+            id: s0,
+            offsets: 0..100,
+            fin: false,
+        }],
+    )
+    .unwrap();
+    tx.protect(
+        now,
+        b"p1",
+        &[StreamMeta {
+            id: s0,
+            offsets: 100..250,
+            fin: true,
+        }],
+    )
+    .unwrap();
+    // After `fin: true`, or across different streams / gaps, entries must remain distinct.
+    tx.protect(
+        now,
+        b"p2",
+        &[
+            StreamMeta {
+                id: s1,
+                offsets: 0..50,
+                fin: false,
+            },
+            StreamMeta {
+                id: s1,
+                offsets: 60..80,
+                fin: false,
+            },
+        ],
+    )
+    .unwrap();
+    let last = tx
+        .protect(
+            now,
+            b"p3",
+            &[StreamMeta {
+                id: s1,
+                offsets: 80..120,
+                fin: false,
+            }],
+        )
+        .unwrap();
+    check_bytes(&tx);
+    tx.pop_repair(1200, 5).unwrap();
+    let acked = tx.ack(now, 6, last.block).unwrap();
+    assert_eq!(acked.len(), 3);
+    assert_eq!(
+        (acked[0].id, &acked[0].offsets, acked[0].fin),
+        (s0, &(0..250), true)
+    );
+    assert_eq!(
+        (acked[1].id, &acked[1].offsets, acked[1].fin),
+        (s1, &(0..50), false)
+    );
+    assert_eq!(
+        (acked[2].id, &acked[2].offsets, acked[2].fin),
+        (s1, &(60..120), false)
+    );
+    check_bytes(&tx);
+}
+
+#[test]
+fn out_of_order_receive_blocks_and_pooled_source_reuse() {
+    let now = Instant::now();
+    let mut rx = state(5, 3, 10);
+    // Admit blocks out of order (2, 0, 1) and complete them in mixed order via lossless & repair paths.
+    for block in [2u64, 0, 1] {
+        for index in 0..2u8 {
+            assert!(
+                !rx.source(
+                    now,
+                    block * 10 + u64::from(index),
+                    SourceSymbolId { block, index },
+                    Bytes::from(vec![block as u8 + index; 32]),
+                )
+                .unwrap()
+                .0
+            );
+        }
+        check_bytes(&rx);
+    }
+    // Complete block 1 losslessly via final source fast-path retirement.
+    assert!(
+        rx.source(
+            now,
+            12,
+            SourceSymbolId { block: 1, index: 2 },
+            Bytes::from(vec![9; 32]),
+        )
+        .unwrap()
+        .1
+        .is_none()
+    );
+    assert!(rx.retired.contains(&1));
+    assert!(!rx.receive.contains_key(&1));
+    check_bytes(&rx);
+
+    // Recover block 0 via repair row 3 (`row == k` XOR parity).
+    let inputs0 = [
+        Bytes::from(vec![0u8; 32]),
+        Bytes::from(vec![1u8; 32]),
+        Bytes::from(vec![7u8; 32]),
+    ];
+    let rep0 = RepairSymbol {
+        k_eff: 3,
+        index: 3,
+        block: 0,
+        data: codec::encode(3, 3, &inputs0, 32),
+    };
+    let rec0 = rx.repair(now, 30, rep0).unwrap().unwrap();
+    assert_eq!(rec0.payloads, [inputs0[2].clone()]);
+    check_bytes(&rx);
+
+    // Complete block 2 losslessly (reuses pooled `Vec<Option<Bytes>>` cleanly on subsequent blocks).
+    rx.source(
+        now,
+        22,
+        SourceSymbolId { block: 2, index: 2 },
+        Bytes::from(vec![8; 32]),
+    )
+    .unwrap();
+    assert_eq!(check_bytes(&rx), 0);
+}
