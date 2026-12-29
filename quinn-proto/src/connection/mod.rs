@@ -3074,31 +3074,50 @@ impl Connection {
             fec.expire(now);
             fec.prune_recovered(self.spaces[SpaceId::Data].dedup.floor());
         }
-        // On an armed receiver, discover any terminal SID in a single frame pass before
-        // delivering DATAGRAMs so duplicate originals never replay datagrams.
-        let fec_rx_armed =
-            !packet.header.is_0rtt() && self.fec.as_ref().is_some_and(|f| f.config.rx.is_some());
+        // On an armed receiver, discover the terminal SID before delivering any DATAGRAMs.
+        // The coded prefix includes controls that recovery must not replay.
         let mut source_end = 0;
-        let mut only_padding = true;
-        let mut has_data = false;
-        let mut first_datagram: Option<(usize, Datagram)> = None;
-        let mut more_datagrams: Vec<(usize, Datagram)> = Vec::new();
+        if !packet.header.is_0rtt()
+            && let Some(fec) = self.fec.as_mut().filter(|f| f.config.rx.is_some())
+        {
+            let mut scan = frame::Iter::new(payload.clone())?;
+            let mut offset = 0;
+            let mut only_padding = true;
+            let mut has_data = false;
+            while let Some((result, size)) = scan.next_with_size() {
+                let frame = result?;
+                match frame {
+                    Frame::SourceSymbolId(id) => {
+                        if !has_data {
+                            return Err(TransportError::FRAME_ENCODING_ERROR(
+                                "SID without protected data",
+                            ));
+                        }
+                        source_end = offset;
+                        (suppress_datagrams, recovered) =
+                            fec.source(now, number, id, payload.slice(..offset))?;
+                    }
+                    Frame::RepairSymbol(_) if !only_padding => {
+                        return Err(TransportError::FRAME_ENCODING_ERROR(
+                            "repair must be standalone",
+                        ));
+                    }
+                    Frame::Stream(_) | Frame::Datagram(_) => has_data = true,
+                    _ => {}
+                }
+                only_padding &= matches!(frame, Frame::Padding);
+                offset += size;
+            }
+        }
         let mut offset = 0;
-        let payload_for_fec = fec_rx_armed.then(|| payload.clone());
         let mut frames = frame::Iter::new(payload)?;
         while let Some((result, frame_size)) = frames.next_with_size() {
-            let frame_offset = offset;
             offset += frame_size;
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
                 _ => Some(trace_span!("frame", ty = %frame.ty())),
             };
-            let was_only_padding = only_padding;
-            only_padding = false;
-            if matches!(frame, Frame::Stream(_) | Frame::Datagram(_)) {
-                has_data = true;
-            }
 
             self.stats.frame_rx.record(&frame);
             // Crypto, Stream and Datagram frames are special cased in order no pollute
@@ -3303,21 +3322,8 @@ impl Connection {
                     trace!("got new token");
                     token_store.insert(server_name, token);
                 }
-                Frame::SourceSymbolId(id) => {
-                    if let Some(raw_payload) = &payload_for_fec {
-                        if !has_data {
-                            return Err(TransportError::FRAME_ENCODING_ERROR(
-                                "SID without protected data",
-                            ));
-                        }
-                        source_end = frame_offset;
-                        (suppress_datagrams, recovered) = self.fec.as_mut().unwrap().source(
-                            now,
-                            number,
-                            id,
-                            raw_payload.slice(..frame_offset),
-                        )?;
-                    } else {
+                Frame::SourceSymbolId(_) => {
+                    if source_end == 0 {
                         warn!("ignoring SRC_SYMBOL_ID before receive-side FEC is enabled");
                     }
                 }
@@ -3330,13 +3336,8 @@ impl Connection {
                     }
                 }
                 Frame::RepairSymbol(symbol) => {
-                    if fec_rx_armed {
-                        if !was_only_padding {
-                            return Err(TransportError::FRAME_ENCODING_ERROR(
-                                "repair must be standalone",
-                            ));
-                        }
-                        recovered = self.fec.as_mut().unwrap().repair(now, number, symbol)?;
+                    if let Some(fec) = self.fec.as_mut().filter(|f| f.config.rx.is_some()) {
+                        recovered = fec.repair(now, number, symbol)?;
                     } else {
                         warn!("ignoring REPAIR_SYMBOL before receive-side FEC is enabled");
                     }
@@ -3350,15 +3351,10 @@ impl Connection {
                     {
                         return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
                     }
-                    if fec_rx_armed {
-                        if first_datagram.is_none() {
-                            first_datagram = Some((offset, datagram));
-                        } else {
-                            more_datagrams.push((offset, datagram));
-                        }
-                    } else if self
-                        .datagrams
-                        .received(datagram, &self.config.datagram_receive_buffer_size)?
+                    if (!suppress_datagrams || offset > source_end)
+                        && self
+                            .datagrams
+                            .received(datagram, &self.config.datagram_receive_buffer_size)?
                     {
                         self.events.push_back(Event::DatagramReceived);
                     }
@@ -3401,18 +3397,6 @@ impl Connection {
                     }
                     self.events.push_back(Event::HandshakeConfirmed);
                     trace!("handshake confirmed");
-                }
-            }
-        }
-
-        if let Some(first) = first_datagram {
-            for (end_offset, datagram) in std::iter::once(first).chain(more_datagrams) {
-                if (!suppress_datagrams || end_offset > source_end)
-                    && self
-                        .datagrams
-                        .received(datagram, &self.config.datagram_receive_buffer_size)?
-                {
-                    self.events.push_back(Event::DatagramReceived);
                 }
             }
         }
