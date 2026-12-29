@@ -70,7 +70,7 @@ const fn build_nibble_tables() -> [NibbleTable; 256] {
 }
 
 /// Pre-replicated 512-bit split-nibble lookup tables for `AVX-512BW` (`vpshufb zmm`).
-#[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[repr(align(64))]
 #[derive(Clone, Copy)]
 struct NibbleTable512 {
@@ -78,7 +78,7 @@ struct NibbleTable512 {
     hi: [u8; 64],
 }
 
-#[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const fn build_nibble_tables_512() -> [NibbleTable512; 256] {
     let mut tables = [NibbleTable512 {
         lo: [0; 64],
@@ -107,7 +107,7 @@ const fn build_nibble_tables_512() -> [NibbleTable512; 256] {
 /// in `GF(2^8)` modulo `0x11d` (`x^8 + x^4 + x^3 + x^2 + 1`).
 ///
 /// `GF2P8AFFINEQB(x, A, 0)` sets output bit `7 - i` to the parity of `x & A.byte[i]`.
-#[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const fn build_gfni_matrices() -> [i64; 256] {
     let mut mats = [0i64; 256];
     let mut c = 0usize;
@@ -177,9 +177,9 @@ const fn build_log_exp() -> LogExpTables {
 }
 
 static NIBBLE_TABLES: [NibbleTable; 256] = build_nibble_tables();
-#[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 static NIBBLE_TABLES_512: [NibbleTable512; 256] = build_nibble_tables_512();
-#[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 static GFNI_MATRICES: [i64; 256] = build_gfni_matrices();
 #[cfg(test)]
 static INVERSES: [u8; 256] = build_inverses();
@@ -224,11 +224,11 @@ enum Backend {
     Ssse3 = 2,
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Avx2 = 3,
-    #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Avx2Gfni = 4,
-    #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Avx512Bw = 5,
-    #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Avx512Gfni = 6,
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     Neon = 7,
@@ -247,11 +247,11 @@ impl Backend {
             2 => Some(Self::Ssse3),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             3 => Some(Self::Avx2),
-            #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             4 => Some(Self::Avx2Gfni),
-            #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             5 => Some(Self::Avx512Bw),
-            #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             6 => Some(Self::Avx512Gfni),
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             7 => Some(Self::Neon),
@@ -280,21 +280,18 @@ fn detect_backend() -> Backend {
 fn detect_backend_cold() -> Backend {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        #[cfg(fec_x86_avx512)]
-        {
-            let has_avx512 = std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512bw")
-                && std::arch::is_x86_feature_detected!("avx512vl");
-            let has_gfni = std::arch::is_x86_feature_detected!("gfni");
-            if has_avx512 && has_gfni {
-                return Backend::Avx512Gfni;
-            }
-            if has_avx512 {
-                return Backend::Avx512Bw;
-            }
-            if std::arch::is_x86_feature_detected!("avx2") && has_gfni {
-                return Backend::Avx2Gfni;
-            }
+        let has_avx512 = std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl");
+        let has_gfni = std::arch::is_x86_feature_detected!("gfni");
+        if has_avx512 && has_gfni {
+            return Backend::Avx512Gfni;
+        }
+        if has_avx512 {
+            return Backend::Avx512Bw;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && has_gfni {
+            return Backend::Avx2Gfni;
         }
         if std::arch::is_x86_feature_detected!("avx2") {
             return Backend::Avx2;
@@ -326,11 +323,11 @@ fn add_with_backend(backend: Backend, dst: &mut [u8], src: &[u8], c: u8) {
         Backend::Ssse3 => unsafe { x86::add_slice_ssse3(dst, src, c) },
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Backend::Avx2 => unsafe { x86::add_slice_avx2(dst, src, c) },
-        #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Backend::Avx2Gfni => unsafe { x86::add_slice_avx2_gfni(dst, src, c) },
-        #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Backend::Avx512Bw => unsafe { x86::add_slice_avx512_bw(dst, src, c) },
-        #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Backend::Avx512Gfni => unsafe { x86::add_slice_avx512_gfni(dst, src, c) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Backend::Neon | Backend::NeonSha3 => unsafe { aarch64::add_slice_neon(dst, src, c) },
@@ -347,9 +344,9 @@ unsafe fn xor_all_with_backend(backend: Backend, dst: *mut u8, inputs: &[*const 
         Backend::Ssse3 => unsafe { x86::xor_all_ssse3(dst, inputs, len) },
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Backend::Avx2 => unsafe { x86::xor_all_avx2(dst, inputs, len) },
-        #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Backend::Avx2Gfni => unsafe { x86::xor_all_avx2(dst, inputs, len) },
-        #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Backend::Avx512Bw | Backend::Avx512Gfni => unsafe { x86::xor_all_avx512(dst, inputs, len) },
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Backend::Neon | Backend::NeonSha3 => unsafe { aarch64::xor_all_neon(dst, inputs, len) },
@@ -371,7 +368,7 @@ unsafe fn run_full_tile<const ROWS: usize>(
     let s_count = inputs.len();
     debug_assert!(s_count <= 256);
 
-    #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     match backend {
         Backend::Avx512Gfni => {
             let mut mats = [MaybeUninit::<[i64; ROWS]>::uninit(); 256];
@@ -448,7 +445,7 @@ unsafe fn run_full_tile<const ROWS: usize>(
         Backend::Ssse3 => unsafe { x86::linear_comb_ssse3(dsts, inputs, tps_init, len) },
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Backend::Avx2 => unsafe { x86::linear_comb_avx2(dsts, inputs, tps_init, len) },
-        #[cfg(all(fec_x86_avx512, any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         Backend::Avx2Gfni | Backend::Avx512Bw | Backend::Avx512Gfni => unreachable!(),
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         Backend::Neon => unsafe { aarch64::linear_comb_neon(dsts, inputs, tps_init, len) },
@@ -598,7 +595,7 @@ fn linear_combination_with_backend(
         }};
     }
 
-    #[cfg(all(fec_x86_avx512, target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     let max_tile = match backend {
         Backend::Avx512Gfni | Backend::Avx512Bw => 12usize,
         Backend::Avx2Gfni => 6usize,
@@ -609,7 +606,7 @@ fn linear_combination_with_backend(
     #[cfg(target_arch = "x86")]
     let max_tile = 2usize;
     #[cfg(not(any(
-        all(fec_x86_avx512, target_arch = "x86_64"),
+        target_arch = "x86_64",
         all(target_arch = "aarch64", target_feature = "neon"),
         target_arch = "x86",
     )))]
@@ -1059,21 +1056,18 @@ mod tests {
             if std::arch::is_x86_feature_detected!("avx2") {
                 list.push(Backend::Avx2);
             }
-            #[cfg(fec_x86_avx512)]
-            {
-                let has_gfni = std::arch::is_x86_feature_detected!("gfni");
-                let has_avx512 = std::arch::is_x86_feature_detected!("avx512f")
-                    && std::arch::is_x86_feature_detected!("avx512bw")
-                    && std::arch::is_x86_feature_detected!("avx512vl");
-                if std::arch::is_x86_feature_detected!("avx2") && has_gfni {
-                    list.push(Backend::Avx2Gfni);
-                }
-                if has_avx512 {
-                    list.push(Backend::Avx512Bw);
-                }
-                if has_avx512 && has_gfni {
-                    list.push(Backend::Avx512Gfni);
-                }
+            let has_gfni = std::arch::is_x86_feature_detected!("gfni");
+            let has_avx512 = std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl");
+            if std::arch::is_x86_feature_detected!("avx2") && has_gfni {
+                list.push(Backend::Avx2Gfni);
+            }
+            if has_avx512 {
+                list.push(Backend::Avx512Bw);
+            }
+            if has_avx512 && has_gfni {
+                list.push(Backend::Avx512Gfni);
             }
         }
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]

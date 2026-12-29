@@ -1,15 +1,12 @@
 //! x86 / x86_64 SIMD backends (`AVX-512+GFNI`, `AVX-512BW`, `AVX2+GFNI`, `AVX2`, and `SSSE3`)
 //! for GF(256) Cauchy Reed-Solomon linear combinations.
-#![cfg_attr(fec_x86_avx512, allow(clippy::incompatible_msrv))]
 
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-#[cfg(fec_x86_avx512)]
-use super::{GFNI_MATRICES, NIBBLE_TABLES_512, NibbleTable512};
-use super::{NIBBLE_TABLES, NibbleTable, scalar};
+use super::{GFNI_MATRICES, NIBBLE_TABLES, NIBBLE_TABLES_512, NibbleTable, NibbleTable512, scalar};
 
 // ==================== Pure-XOR Multi-Input Kernels (`c == 1`) ====================
 
@@ -107,7 +104,6 @@ pub(super) unsafe fn xor_all_avx2(dst: *mut u8, inputs: &[*const u8], len: usize
     }
 }
 
-#[cfg(fec_x86_avx512)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub(super) unsafe fn xor_all_avx512(dst: *mut u8, inputs: &[*const u8], len: usize) {
     if len == 0 {
@@ -258,7 +254,6 @@ pub(super) unsafe fn add_slice_avx2(dst: &mut [u8], src: &[u8], c: u8) {
     }
 }
 
-#[cfg(fec_x86_avx512)]
 #[target_feature(enable = "avx2,gfni")]
 pub(super) unsafe fn add_slice_avx2_gfni(dst: &mut [u8], src: &[u8], c: u8) {
     let len = dst.len().min(src.len());
@@ -300,7 +295,6 @@ pub(super) unsafe fn add_slice_avx2_gfni(dst: &mut [u8], src: &[u8], c: u8) {
     }
 }
 
-#[cfg(fec_x86_avx512)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub(super) unsafe fn add_slice_avx512_bw(dst: &mut [u8], src: &[u8], c: u8) {
     let len = dst.len().min(src.len());
@@ -358,7 +352,6 @@ pub(super) unsafe fn add_slice_avx512_bw(dst: &mut [u8], src: &[u8], c: u8) {
     }
 }
 
-#[cfg(fec_x86_avx512)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
 pub(super) unsafe fn add_slice_avx512_gfni(dst: &mut [u8], src: &[u8], c: u8) {
     let len = dst.len().min(src.len());
@@ -528,7 +521,6 @@ pub(super) unsafe fn linear_comb_avx2<const ROWS: usize>(
 
 /// 256-bit `AVX2 + GFNI` (`vgf2p8affineqb ymm`) kernel for CPUs with GFNI without AVX-512
 /// (e.g., Intel Alder Lake / Raptor Lake / Arrow Lake). Tiled up to `ROWS = 6` on `x86_64`.
-#[cfg(fec_x86_avx512)]
 #[target_feature(enable = "avx2,gfni")]
 pub(super) unsafe fn linear_comb_avx2_gfni<const ROWS: usize>(
     dsts: &[*mut u8; ROWS],
@@ -593,7 +585,6 @@ pub(super) unsafe fn linear_comb_avx2_gfni<const ROWS: usize>(
 
 /// 512-bit `AVX-512BW` (`vpshufb zmm` + `vpternlogd` 3-way XOR) kernel for AVX-512 CPUs without GFNI.
 /// Tiles up to `ROWS = 12` on `x86_64` using 32 ZMM registers and masked tail load/store.
-#[cfg(fec_x86_avx512)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub(super) unsafe fn linear_comb_avx512_bw<const ROWS: usize>(
     dsts: &[*mut u8; ROWS],
@@ -667,7 +658,6 @@ pub(super) unsafe fn linear_comb_avx512_bw<const ROWS: usize>(
 
 /// 512-bit `AVX-512 + GFNI` (`vgf2p8affineqb zmm` + `vpternlogq` 2-input XOR fusion) kernel.
 /// Tiles up to `ROWS = 12` on `x86_64` (24 accumulators + 4 temps <= 32 ZMMs).
-#[cfg(fec_x86_avx512)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
 pub(super) unsafe fn linear_comb_avx512_gfni<const ROWS: usize>(
     dsts: &[*mut u8; ROWS],
