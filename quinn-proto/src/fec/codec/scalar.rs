@@ -1,6 +1,6 @@
 //! Portable scalar fallback kernels for GF(256) Cauchy Reed-Solomon linear combinations.
 
-use super::NIBBLE_TABLES;
+use super::{NIBBLE_TABLES, NibbleTable};
 
 fn xor_slice(dst: &mut [u8], src: &[u8]) {
     let len = dst.len().min(src.len());
@@ -13,6 +13,38 @@ fn xor_slice(dst: &mut [u8], src: &[u8]) {
     }
     while i < len {
         dst[i] ^= src[i];
+        i += 1;
+    }
+}
+
+/// Multi-input pure XOR into raw `dst` starting at `offset` in each input for `len` bytes.
+pub(super) unsafe fn xor_all(dst: *mut u8, inputs: &[*const u8], offset: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if inputs.len() == 1 {
+        unsafe { std::ptr::copy_nonoverlapping(inputs[0].add(offset), dst, len) };
+        return;
+    }
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let mut acc = inputs[0].add(offset + i).cast::<u64>().read_unaligned();
+            for &inp in &inputs[1..] {
+                acc ^= inp.add(offset + i).cast::<u64>().read_unaligned();
+            }
+            dst.add(i).cast::<u64>().write_unaligned(acc);
+        }
+        i += 8;
+    }
+    while i < len {
+        unsafe {
+            let mut acc = *inputs[0].add(offset + i);
+            for &inp in &inputs[1..] {
+                acc ^= *inp.add(offset + i);
+            }
+            *dst.add(i) = acc;
+        }
         i += 1;
     }
 }
@@ -32,35 +64,31 @@ pub(super) fn add_slice(dst: &mut [u8], src: &[u8], c: u8) {
     }
 }
 
-pub(super) fn scale_slice(data: &mut [u8], c: u8) {
-    if c == 1 || data.is_empty() {
-        return;
-    }
-    if c == 0 {
-        data.fill(0);
-        return;
-    }
-    let t = &NIBBLE_TABLES[c as usize];
-    for d in data {
-        let s = *d;
-        *d = t.lo[(s & 0x0f) as usize] ^ t.hi[(s >> 4) as usize];
-    }
-}
-
-pub(super) fn linear_comb_prefix<const ROWS: usize>(
-    dsts: &mut [&mut [u8]; ROWS],
-    inputs: &[&[u8]],
-    coeffs: &[[u8; ROWS]],
-    len: usize,
+/// Single-pass register-accumulated scalar linear combination over byte range `start..end`.
+/// Initializes `dsts[r][start..end]` directly without reading uninitialized destination bytes.
+pub(super) unsafe fn linear_comb_range<const ROWS: usize>(
+    dsts: &[*mut u8; ROWS],
+    inputs: &[*const u8],
+    tables: &[[*const NibbleTable; ROWS]],
+    start: usize,
+    end: usize,
 ) {
-    for dst in dsts.iter_mut() {
-        dst[..len].fill(0);
-    }
-    for (inp, c) in inputs.iter().zip(coeffs) {
-        let src = &inp[..len];
+    let s_count = inputs.len();
+    for i in start..end {
+        let mut acc = [0u8; ROWS];
+        for s_idx in 0..s_count {
+            let s = unsafe { *(*inputs.get_unchecked(s_idx)).add(i) };
+            let lo = (s & 0x0f) as usize;
+            let hi = (s >> 4) as usize;
+            let tps = unsafe { tables.get_unchecked(s_idx) };
+            for r in 0..ROWS {
+                let t = unsafe { &*tps[r] };
+                acc[r] ^= t.lo[lo] ^ t.hi[hi];
+            }
+        }
         for r in 0..ROWS {
-            if c[r] != 0 {
-                add_slice(&mut dsts[r][..len], src, c[r]);
+            unsafe {
+                *dsts[r].add(i) = acc[r];
             }
         }
     }

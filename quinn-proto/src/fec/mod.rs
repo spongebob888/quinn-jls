@@ -8,8 +8,9 @@ mod tests;
 pub(crate) use config::DirectionalConfig;
 pub use config::{FecConfig, FecError};
 
-use bytes::Bytes;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{collections::VecDeque, ops::Index};
+
+use bytes::{Bytes, BytesMut};
 
 use crate::{
     Instant, TransportError,
@@ -24,6 +25,7 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORK: usize = 128 * 1024 * 1024;
 const SOURCE_OVERHEAD: usize = 64;
 const REPAIR_OVERHEAD: usize = 128;
+const MAX_POOLED_SOURCE_VECS: usize = 4;
 
 /// Statistics for FEC traffic and recovery, not network packet acknowledgments.
 #[derive(Default, Debug, Clone, Copy)]
@@ -45,20 +47,174 @@ pub struct FecStats {
     pub evicted: u64,
 }
 
+/// Compact sorted map of received repair symbols `(row_index, payload)` for a single block.
+/// Avoids `BTreeMap` heap node allocations while preserving sorted `u8` row iteration.
+#[derive(Default)]
+struct RepairList {
+    entries: Vec<(u8, Bytes)>,
+}
+
+impl RepairList {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn get(&self, index: &u8) -> Option<&Bytes> {
+        let pos = self.entries.binary_search_by_key(index, |(r, _)| *r).ok()?;
+        Some(&self.entries[pos].1)
+    }
+
+    fn insert(&mut self, index: u8, data: Bytes) {
+        if self.entries.last().is_none_or(|(last, _)| *last < index) {
+            self.entries.push((index, data));
+            return;
+        }
+        match self.entries.binary_search_by_key(&index, |(r, _)| *r) {
+            Ok(pos) => self.entries[pos].1 = data,
+            Err(pos) => self.entries.insert(pos, (index, data)),
+        }
+    }
+
+    #[inline]
+    fn values(&self) -> impl Iterator<Item = &Bytes> {
+        self.entries.iter().map(|(_, b)| b)
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&u8, &Bytes)> {
+        self.entries.iter().map(|(r, b)| (r, b))
+    }
+}
+
 struct ReceiveBlock {
     deadline: Instant,
     // Budget charge for the block, source slots, and stored symbols.
     bytes: usize,
     sources: Vec<Option<Bytes>>,
+    present_sources: usize,
     highest_source: Option<u64>,
     repair_bound: Option<u64>,
     k_eff: Option<usize>,
-    repairs: BTreeMap<u8, Bytes>,
+    min_repair_width: Option<usize>,
+    repairs: RepairList,
 }
 
 impl ReceiveBlock {
+    #[inline]
     fn repair_width(&self) -> Option<usize> {
-        self.repairs.values().map(Bytes::len).min()
+        self.min_repair_width
+    }
+}
+
+/// Contiguous sorted ledger of active receive blocks (bounded by `MAX_BLOCKS = 32`).
+#[derive(Default)]
+struct ReceiveLedger {
+    entries: VecDeque<(u64, ReceiveBlock)>,
+}
+
+impl ReceiveLedger {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn find_index(&self, id: u64) -> Result<usize, usize> {
+        if let Some((last_id, _)) = self.entries.back() {
+            if id > *last_id {
+                return Err(self.entries.len());
+            }
+            if id == *last_id {
+                return Ok(self.entries.len() - 1);
+            }
+        }
+        if let Some((first_id, _)) = self.entries.front() {
+            if id < *first_id {
+                return Err(0);
+            }
+            if id == *first_id {
+                return Ok(0);
+            }
+        }
+        let (a, b) = self.entries.as_slices();
+        if let Some((last_a, _)) = a.last()
+            && id <= *last_a
+        {
+            return a.binary_search_by_key(&id, |(k, _)| *k);
+        }
+        match b.binary_search_by_key(&id, |(k, _)| *k) {
+            Ok(idx) => Ok(a.len() + idx),
+            Err(idx) => Err(a.len() + idx),
+        }
+    }
+
+    #[inline]
+    fn contains_key(&self, id: &u64) -> bool {
+        self.find_index(*id).is_ok()
+    }
+
+    #[inline]
+    fn get(&self, id: &u64) -> Option<&ReceiveBlock> {
+        let idx = self.find_index(*id).ok()?;
+        Some(&self.entries[idx].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: &u64) -> Option<&mut ReceiveBlock> {
+        let idx = self.find_index(*id).ok()?;
+        Some(&mut self.entries[idx].1)
+    }
+
+    fn or_insert_with(&mut self, id: u64, f: impl FnOnce() -> ReceiveBlock) -> &mut ReceiveBlock {
+        match self.find_index(id) {
+            Ok(idx) => &mut self.entries[idx].1,
+            Err(pos) => {
+                let block = f();
+                if pos == self.entries.len() {
+                    self.entries.push_back((id, block));
+                } else if pos == 0 {
+                    self.entries.push_front((id, block));
+                } else {
+                    self.entries.insert(pos, (id, block));
+                }
+                &mut self.entries[pos].1
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &u64) -> Option<ReceiveBlock> {
+        let idx = self.find_index(*id).ok()?;
+        if idx == 0 {
+            self.entries.pop_front().map(|(_, b)| b)
+        } else if idx + 1 == self.entries.len() {
+            self.entries.pop_back().map(|(_, b)| b)
+        } else {
+            self.entries.remove(idx).map(|(_, b)| b)
+        }
+    }
+
+    #[inline]
+    fn values(&self) -> impl Iterator<Item = &ReceiveBlock> {
+        self.entries.iter().map(|(_, b)| b)
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = (&u64, &ReceiveBlock)> {
+        self.entries.iter().map(|(k, b)| (k, b))
+    }
+}
+
+impl Index<&u64> for ReceiveLedger {
+    type Output = ReceiveBlock;
+
+    fn index(&self, id: &u64) -> &Self::Output {
+        self.get(id).expect("ReceiveBlock not found")
     }
 }
 
@@ -75,6 +231,262 @@ impl SentBlock {
     }
 }
 
+/// Monotonic ring-backed ledger of sealed transmit blocks (bounded by `MAX_METADATA = 256`).
+/// Gives $O(1)$ front expiration, $O(1)$ minimum deadline lookup, and $O(1)$ back lookup on send.
+#[derive(Default)]
+struct SentLedger {
+    entries: VecDeque<(u64, SentBlock)>,
+}
+
+impl SentLedger {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn find_index(&self, id: u64) -> Result<usize, usize> {
+        if let Some((last_id, _)) = self.entries.back() {
+            if id > *last_id {
+                return Err(self.entries.len());
+            }
+            if id == *last_id {
+                return Ok(self.entries.len() - 1);
+            }
+        }
+        if let Some((first_id, _)) = self.entries.front() {
+            if id < *first_id {
+                return Err(0);
+            }
+            if id == *first_id {
+                return Ok(0);
+            }
+        }
+        let (a, b) = self.entries.as_slices();
+        if let Some((last_a, _)) = a.last()
+            && id <= *last_a
+        {
+            return a.binary_search_by_key(&id, |(k, _)| *k);
+        }
+        match b.binary_search_by_key(&id, |(k, _)| *k) {
+            Ok(idx) => Ok(a.len() + idx),
+            Err(idx) => Err(a.len() + idx),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, id: &u64) -> bool {
+        self.find_index(*id).is_ok()
+    }
+
+    #[inline]
+    fn get(&self, id: &u64) -> Option<&SentBlock> {
+        let idx = self.find_index(*id).ok()?;
+        Some(&self.entries[idx].1)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: &u64) -> Option<&mut SentBlock> {
+        let idx = self.find_index(*id).ok()?;
+        Some(&mut self.entries[idx].1)
+    }
+
+    fn insert(&mut self, id: u64, block: SentBlock) {
+        match self.find_index(id) {
+            Ok(idx) => self.entries[idx].1 = block,
+            Err(pos) => {
+                if pos == self.entries.len() {
+                    self.entries.push_back((id, block));
+                } else {
+                    self.entries.insert(pos, (id, block));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn pop_first(&mut self) -> Option<(u64, SentBlock)> {
+        self.entries.pop_front()
+    }
+
+    fn remove(&mut self, id: &u64) -> Option<SentBlock> {
+        let idx = self.find_index(*id).ok()?;
+        if idx == 0 {
+            self.entries.pop_front().map(|(_, b)| b)
+        } else if idx + 1 == self.entries.len() {
+            self.entries.pop_back().map(|(_, b)| b)
+        } else {
+            self.entries.remove(idx).map(|(_, b)| b)
+        }
+    }
+
+    #[inline]
+    fn front_deadline(&self) -> Option<Instant> {
+        self.entries.front().map(|(_, b)| b.deadline)
+    }
+
+    #[inline]
+    fn expire_before(&mut self, now: Instant, retained_bytes: &mut usize) {
+        // Deadlines are assigned monotonically (`now + config.lifetime()`).
+        while self.entries.front().is_some_and(|(_, b)| b.deadline <= now) {
+            let (_, expired) = self.entries.pop_front().unwrap();
+            *retained_bytes -= expired.bytes();
+        }
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &SentBlock> {
+        self.entries.iter().map(|(_, b)| b)
+    }
+}
+
+/// Zero-node-allocation sorted ring set of recently retired receive block IDs (`<= MAX_METADATA`).
+#[derive(Default)]
+struct RetiredSet {
+    entries: VecDeque<u64>,
+}
+
+impl RetiredSet {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn contains(&self, id: &u64) -> bool {
+        let target = *id;
+        if let Some(&last) = self.entries.back() {
+            if target > last {
+                return false;
+            }
+            if target == last {
+                return true;
+            }
+        } else {
+            return false;
+        }
+        if let Some(&first) = self.entries.front() {
+            if target < first {
+                return false;
+            }
+            if target == first {
+                return true;
+            }
+        }
+        let (a, b) = self.entries.as_slices();
+        if a.last().is_some_and(|&last_a| target <= last_a) {
+            a.binary_search(&target).is_ok()
+        } else {
+            b.binary_search(&target).is_ok()
+        }
+    }
+
+    fn insert(&mut self, id: u64) {
+        if let Some(&last) = self.entries.back() {
+            if id > last {
+                self.entries.push_back(id);
+                return;
+            }
+            if id == last {
+                return;
+            }
+        } else {
+            self.entries.push_back(id);
+            return;
+        }
+        let (a, b) = self.entries.as_slices();
+        let pos = if a.last().is_some_and(|&last_a| id <= last_a) {
+            match a.binary_search(&id) {
+                Ok(_) => return,
+                Err(idx) => idx,
+            }
+        } else {
+            match b.binary_search(&id) {
+                Ok(_) => return,
+                Err(idx) => a.len() + idx,
+            }
+        };
+        if pos == 0 {
+            self.entries.push_front(id);
+        } else {
+            self.entries.insert(pos, id);
+        }
+    }
+
+    #[inline]
+    fn pop_first(&mut self) -> Option<u64> {
+        self.entries.pop_front()
+    }
+}
+
+/// Contiguous sorted ledger of recovered block dedup masks (`<= MAX_METADATA`).
+#[derive(Default)]
+struct RecoveredLedger {
+    entries: VecDeque<(u64, (u64, [u64; 4]))>,
+}
+
+impl RecoveredLedger {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn find_index(&self, id: u64) -> Result<usize, usize> {
+        if let Some((last_id, _)) = self.entries.back() {
+            if id > *last_id {
+                return Err(self.entries.len());
+            }
+            if id == *last_id {
+                return Ok(self.entries.len() - 1);
+            }
+        }
+        let (a, b) = self.entries.as_slices();
+        if a.last().is_some_and(|(last_a, _)| id <= *last_a) {
+            a.binary_search_by_key(&id, |(k, _)| *k)
+        } else {
+            match b.binary_search_by_key(&id, |(k, _)| *k) {
+                Ok(idx) => Ok(a.len() + idx),
+                Err(idx) => Err(a.len() + idx),
+            }
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: &u64) -> Option<&(u64, [u64; 4])> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let idx = self.find_index(*id).ok()?;
+        Some(&self.entries[idx].1)
+    }
+
+    fn insert(&mut self, id: u64, val: (u64, [u64; 4])) {
+        match self.find_index(id) {
+            Ok(idx) => self.entries[idx].1 = val,
+            Err(pos) => {
+                if pos == self.entries.len() {
+                    self.entries.push_back((id, val));
+                } else {
+                    self.entries.insert(pos, (id, val));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn retain_above(&mut self, dedup_floor: u64) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.entries.retain(|(_, (bound, _))| *bound > dedup_floor);
+    }
+}
+
 pub(crate) struct Recovery {
     pub(crate) block: u64,
     pub(crate) payloads: Vec<Bytes>,
@@ -87,18 +499,21 @@ pub(crate) struct State {
     highest_receive_block: u64,
     send_deadline: Option<Instant>,
     sources: Vec<Bytes>,
+    tx_arena: BytesMut,
+    tx_plan: Option<codec::EncoderPlan>,
     source_bytes: usize,
     streams: Vec<StreamMeta>,
     // Budget charge for pending repairs and the sent and receive block maps.
     retained_bytes: usize,
     // Pending repairs retain their extended block sequence until sent.
     pending: VecDeque<(Instant, RepairSymbol)>,
-    sent: BTreeMap<u64, SentBlock>,
-    receive: BTreeMap<u64, ReceiveBlock>,
-    retired: BTreeSet<u64>,
+    sent: SentLedger,
+    receive: ReceiveLedger,
+    free_source_vecs: Vec<Vec<Option<Bytes>>>,
+    retired: RetiredSet,
     floor: u64,
     // Indexes reconstructed locally and the exclusive upper bound on their packet numbers.
-    recovered: BTreeMap<u64, (u64, [u64; 4])>,
+    recovered: RecoveredLedger,
     feedback: VecDeque<(Instant, u64)>,
     work: usize,
     pub(crate) stats: FecStats,
@@ -112,15 +527,18 @@ impl State {
             highest_receive_block: 0,
             send_deadline: None,
             sources: Vec::new(),
+            tx_arena: BytesMut::new(),
+            tx_plan: None,
             source_bytes: 0,
             streams: Vec::new(),
             retained_bytes: 0,
             pending: VecDeque::new(),
-            sent: BTreeMap::new(),
-            receive: BTreeMap::new(),
-            retired: BTreeSet::new(),
+            sent: SentLedger::default(),
+            receive: ReceiveLedger::default(),
+            free_source_vecs: Vec::new(),
+            retired: RetiredSet::default(),
             floor: 0,
-            recovered: BTreeMap::new(),
+            recovered: RecoveredLedger::default(),
             feedback: VecDeque::new(),
             work: MAX_WORK,
             stats: FecStats::default(),
@@ -162,9 +580,27 @@ impl State {
             index: self.sources.len() as u8,
             block: self.next_block & MAX_FEC_BLOCK,
         };
-        self.sources.push(Bytes::copy_from_slice(data));
+        // Allocate from a reusable `BytesMut` arena; once `seal` clears `self.sources`,
+        // `tx_arena` reclaims its backing capacity in-place with zero per-packet `malloc`.
+        self.tx_arena.reserve(data.len());
+        self.tx_arena.extend_from_slice(data);
+        self.sources.push(self.tx_arena.split().freeze());
         self.source_bytes += source_bytes;
-        self.streams.extend_from_slice(streams);
+
+        // Coalesce contiguous stream ranges on the same stream ID to keep `SentBlock::streams` compact.
+        for meta in streams {
+            if let Some(last) = self.streams.last_mut()
+                && last.id == meta.id
+                && last.offsets.end == meta.offsets.start
+                && !last.fin
+            {
+                last.offsets.end = meta.offsets.end;
+                last.fin = meta.fin;
+            } else {
+                self.streams.push(meta.clone());
+            }
+        }
+
         self.stats.sources_tx += 1;
         self.send_deadline
             .get_or_insert_with(|| now.checked_add(config.flush_timeout).unwrap_or(now));
@@ -197,7 +633,13 @@ impl State {
         {
             self.work -= cost;
             let deadline = now.checked_add(config.lifetime()).unwrap_or(now);
-            for (i, data) in codec::encode_block(k, count, &self.sources, width)
+            let max_repairs = usize::from(config.n - k);
+            let plan = match &mut self.tx_plan {
+                Some(plan) if plan.matches(k, max_repairs) => plan,
+                slot => slot.insert(codec::EncoderPlan::new(k, max_repairs)),
+            };
+            for (i, data) in plan
+                .encode(count, &self.sources, width)
                 .into_iter()
                 .enumerate()
             {
@@ -226,10 +668,10 @@ impl State {
             }
         } else {
             self.stats.evicted += 1;
+            self.streams = Vec::new();
         }
-        self.sources = Vec::new();
+        self.sources.clear();
         self.source_bytes = 0;
-        self.streams = Vec::new();
     }
 
     pub(crate) fn has_repair(&self, capacity: usize) -> bool {
@@ -257,6 +699,13 @@ impl State {
     }
 
     pub(crate) fn discard_oversize(&mut self, capacity: usize) {
+        if self
+            .pending
+            .iter()
+            .all(|(_, repair)| repair.size() <= capacity)
+        {
+            return;
+        }
         self.retain_pending(|_, repair| repair.size() <= capacity);
     }
 
@@ -329,22 +778,33 @@ impl State {
         block
     }
 
+    fn recycle_source_vec(&mut self, mut sources: Vec<Option<Bytes>>) {
+        if self.free_source_vecs.len() < MAX_POOLED_SOURCE_VECS {
+            sources.clear();
+            self.free_source_vecs.push(sources);
+        }
+    }
+
     fn retire(&mut self, id: u64) {
         if let Some(block) = self.receive.remove(&id) {
             self.retained_bytes -= block.bytes;
+            self.recycle_source_vec(block.sources);
         }
         if id >= self.floor {
             self.retired.insert(id);
         }
         if self.retired.len() > MAX_METADATA {
             self.floor = self.retired.pop_first().unwrap() + 1;
-            self.receive.retain(|&id, block| {
-                let keep = id >= self.floor;
-                if !keep {
-                    self.retained_bytes -= block.bytes;
-                }
-                keep
-            });
+            while self
+                .receive
+                .entries
+                .front()
+                .is_some_and(|(front_id, _)| *front_id < self.floor)
+            {
+                let (_, block) = self.receive.entries.pop_front().unwrap();
+                self.retained_bytes -= block.bytes;
+                self.recycle_source_vec(block.sources);
+            }
         }
     }
 
@@ -365,23 +825,28 @@ impl State {
             self.stats.evicted += 1;
             return false;
         }
-        self.receive.entry(id).or_insert_with(|| {
+        if !exists {
+            let mut sources = self.free_source_vecs.pop().unwrap_or_default();
+            sources.resize(config.k as usize, None);
+            let deadline = now.checked_add(config.lifetime()).unwrap_or(now);
             self.retained_bytes += block_bytes;
-            ReceiveBlock {
-                deadline: now.checked_add(config.lifetime()).unwrap_or(now),
+            self.receive.or_insert_with(id, || ReceiveBlock {
+                deadline,
                 bytes: block_bytes,
-                sources: vec![None; config.k as usize],
+                sources,
+                present_sources: 0,
                 highest_source: None,
                 repair_bound: None,
                 k_eff: None,
-                repairs: BTreeMap::new(),
-            }
-        });
+                min_repair_width: None,
+                repairs: RepairList::default(),
+            });
+        }
         true
     }
 
     pub(crate) fn prune_recovered(&mut self, dedup_floor: u64) {
-        self.recovered.retain(|_, (bound, _)| *bound > dedup_floor);
+        self.recovered.retain_above(dedup_floor);
     }
 
     pub(crate) fn source(
@@ -422,14 +887,23 @@ impl State {
                 return Ok((true, None));
             }
         }
-        if !self.admit(now, block, data.len(), config) {
+        let data_len = data.len();
+        if !self.admit(now, block, data_len, config) {
             return Ok((false, None));
         }
         let b = self.receive.get_mut(&block).unwrap();
+        let target_k = b.k_eff.unwrap_or(config.k as usize);
+        if b.present_sources + 1 == target_k {
+            // Fast path: the arriving source completes the block with zero missing slots,
+            // so retire immediately without storing `data` or scanning `sources`.
+            self.retire(block);
+            return Ok((false, None));
+        }
         b.highest_source = Some(pn.max(b.highest_source.unwrap_or(0)));
-        b.sources[i] = Some(Bytes::copy_from_slice(&data));
-        b.bytes += data.len();
-        self.retained_bytes += data.len();
+        b.sources[i] = Some(data);
+        b.present_sources += 1;
+        b.bytes += data_len;
+        self.retained_bytes += data_len;
         Ok((false, self.try_recover(block, config.k)))
     }
 
@@ -452,24 +926,21 @@ impl State {
             return Err(invalid("invalid FEC repair dimensions"));
         }
         let block = self.extend_receive_block(symbol.block);
+        let incoming_len = symbol.data.len();
         if let Some(b) = self.receive.get(&block) {
             if b.k_eff.is_some_and(|k| k != k_eff)
                 || b.highest_source.is_some_and(|s| s >= pn)
                 || b.sources[k_eff..].iter().any(Option::is_some)
-                || b.sources
-                    .iter()
-                    .flatten()
-                    .any(|s| s.len() > symbol.data.len())
+                || b.sources.iter().flatten().any(|s| s.len() > incoming_len)
             {
                 return Err(invalid("inconsistent FEC repair"));
             }
             if let Some(width) = b.repair_width() {
                 // Only bytes beyond the shortest repair can be treated as wire padding.
-                let incoming = symbol.data.len();
-                let valid_padding = if incoming < width {
+                let valid_padding = if incoming_len < width {
                     b.repairs
                         .values()
-                        .all(|r| r[incoming..width].iter().all(|&byte| byte == 0))
+                        .all(|r| r[incoming_len..width].iter().all(|&byte| byte == 0))
                 } else {
                     symbol.data[width..].iter().all(|&byte| byte == 0)
                 };
@@ -478,30 +949,37 @@ impl State {
                 }
             }
             if let Some(existing) = b.repairs.get(&symbol.index) {
-                let shared = existing.len().min(symbol.data.len());
+                let existing_len = existing.len();
+                let shared = existing_len.min(incoming_len);
                 if existing[..shared] != symbol.data[..shared] {
                     return Err(invalid("conflicting FEC repair"));
                 }
-                if symbol.data.len() < existing.len() {
-                    let freed = existing.len() - symbol.data.len();
+                if incoming_len < existing_len {
+                    let freed = existing_len - incoming_len;
                     let b = self.receive.get_mut(&block).unwrap();
-                    b.repairs
-                        .insert(symbol.index, Bytes::copy_from_slice(&symbol.data));
+                    b.repairs.insert(symbol.index, symbol.data);
+                    b.min_repair_width = Some(
+                        b.min_repair_width
+                            .map_or(incoming_len, |w| w.min(incoming_len)),
+                    );
                     b.bytes -= freed;
                     self.retained_bytes -= freed;
                 }
                 return Ok(None);
             }
         }
-        if !self.admit(now, block, symbol.data.len(), config) {
+        if !self.admit(now, block, incoming_len, config) {
             return Ok(None);
         }
         let b = self.receive.get_mut(&block).unwrap();
         b.k_eff = Some(k_eff);
         b.repair_bound = Some(pn.min(b.repair_bound.unwrap_or(pn)));
-        b.repairs
-            .insert(symbol.index, Bytes::copy_from_slice(&symbol.data));
-        let bytes = symbol.data.len() + REPAIR_OVERHEAD;
+        b.min_repair_width = Some(
+            b.min_repair_width
+                .map_or(incoming_len, |w| w.min(incoming_len)),
+        );
+        b.repairs.insert(symbol.index, symbol.data);
+        let bytes = incoming_len + REPAIR_OVERHEAD;
         b.bytes += bytes;
         self.retained_bytes += bytes;
         Ok(self.try_recover(block, config.k))
@@ -509,8 +987,13 @@ impl State {
 
     fn try_recover(&mut self, id: u64, k: u8) -> Option<Recovery> {
         let b = &self.receive[&id];
-        let source = &b.sources[..b.k_eff.unwrap_or(k as usize)];
-        let missing = source.iter().filter(|s| s.is_none()).count();
+        let target_k = b.k_eff.unwrap_or(k as usize);
+        let source = &b.sources[..target_k];
+        debug_assert_eq!(
+            b.present_sources,
+            source.iter().filter(|s| s.is_some()).count()
+        );
+        let missing = target_k - b.present_sources;
         if missing == 0 {
             self.retire(id);
             return None;
@@ -544,40 +1027,64 @@ impl State {
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.send_deadline
-            .into_iter()
-            .chain(self.pending.iter().map(|(t, _)| *t))
-            .chain(self.receive.values().map(|b| b.deadline))
-            .chain(self.sent.values().map(|b| b.deadline))
-            .chain(self.feedback.iter().map(|(t, _)| *t))
-            .min()
+        // `pending`, `sent`, and `feedback` have monotonically assigned deadlines, so their
+        // `front()` already holds the minimum in O(1); `receive` holds at most `MAX_BLOCKS = 32`.
+        let mut min_dl = self.send_deadline;
+        let mut take_min = |cand: Option<Instant>| {
+            if let Some(t) = cand {
+                min_dl = Some(min_dl.map_or(t, |cur| cur.min(t)));
+            }
+        };
+        take_min(self.pending.front().map(|(t, _)| *t));
+        take_min(self.sent.front_deadline());
+        take_min(self.feedback.front().map(|(t, _)| *t));
+        for b in self.receive.values() {
+            take_min(Some(b.deadline));
+        }
+        min_dl
     }
 
     pub(crate) fn expire(&mut self, now: Instant) {
         let next_block = self.next_block;
-        self.retain_pending(|t, repair| {
-            t > now && next_block - repair.block <= HALF_BLOCK_ID_RANGE
-        });
-        self.feedback.retain(|(t, block)| {
-            *t > now && self.highest_receive_block - block < HALF_BLOCK_ID_RANGE
-        });
-        self.sent.retain(|_, b| {
-            let keep = b.deadline > now;
-            if !keep {
-                self.retained_bytes -= b.bytes();
+        // Both `deadline` and `repair.block` increase monotonically from front to back.
+        while let Some((t, repair)) = self.pending.front() {
+            if *t > now && next_block - repair.block <= HALF_BLOCK_ID_RANGE {
+                break;
             }
-            keep
-        });
-        let expired: Vec<_> = self
-            .receive
-            .iter()
-            .filter_map(|(&id, b)| (b.deadline <= now).then_some(id))
-            .collect();
-        for id in expired {
-            self.retire(id);
+            let (_, repair) = self.pending.pop_front().unwrap();
+            self.retained_bytes -= repair.data.len() + REPAIR_OVERHEAD;
             self.stats.evicted += 1;
-            self.stats.failed_blocks += 1;
         }
+
+        if !self.feedback.is_empty() {
+            while self.feedback.front().is_some_and(|(t, _)| *t <= now) {
+                self.feedback.pop_front();
+            }
+            if self.highest_receive_block >= HALF_BLOCK_ID_RANGE {
+                let highest = self.highest_receive_block;
+                self.feedback
+                    .retain(|(_, block)| highest - *block < HALF_BLOCK_ID_RANGE);
+            }
+        }
+
+        self.sent.expire_before(now, &mut self.retained_bytes);
+
+        if !self.receive.is_empty() {
+            let mut expired = [0u64; MAX_BLOCKS];
+            let mut count = 0usize;
+            for (&id, b) in self.receive.iter() {
+                if b.deadline <= now {
+                    expired[count] = id;
+                    count += 1;
+                }
+            }
+            for &id in &expired[..count] {
+                self.retire(id);
+                self.stats.evicted += 1;
+                self.stats.failed_blocks += 1;
+            }
+        }
+
         if self.send_deadline.is_some_and(|t| t <= now) {
             self.seal(now);
         }
