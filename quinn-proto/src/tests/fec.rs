@@ -1,4 +1,23 @@
+use std::sync::Mutex;
+
 use super::*;
+use crate::fec;
+
+type FecCapture = Arc<Mutex<Vec<(Bytes, bool, bool)>>>;
+
+/// Record encrypted identity after classifying plaintext, never inspect ciphertext for frames.
+fn capture_fec(config: &mut TransportConfig) -> FecCapture {
+    let packets = Arc::new(Mutex::new(Vec::new()));
+    let captured = packets.clone();
+    config.fec_packet_observer(Arc::new(move |data, source, repair| {
+        if source || repair {
+            let mut packets = captured.lock().unwrap();
+            assert!(packets.len() < 1024, "test capture bound exceeded");
+            packets.push((Bytes::copy_from_slice(data), source, repair));
+        }
+    }));
+    packets
+}
 
 fn config() -> FecConfig {
     FecConfig::new(6, 4, Duration::from_millis(10)).unwrap()
@@ -538,7 +557,7 @@ fn fec_timed_repair_with_padding_and_mtu_reduction() {
         .enable_fec_transmit(config())
         .unwrap();
     let protected_max = pair.client_datagrams(c).max_size().unwrap();
-    assert_eq!(ordinary_max - protected_max, frame::SourceSymbolId::SIZE);
+    assert_eq!(ordinary_max - protected_max, fec::SourceSymbolId::SIZE);
     assert_eq!(pair.server_datagrams(s).max_size(), Some(reverse_max));
     assert_matches!(
         pair.client_datagrams(c)
@@ -578,7 +597,7 @@ fn fec_timed_repair_with_padding_and_mtu_reduction() {
     loop {
         let (frame, size) = frames.next_with_size().unwrap();
         match frame.unwrap() {
-            Frame::SourceSymbolId(_) => break,
+            Frame::Fec(fec::Frame::SourceSymbolId(_)) => break,
             Frame::Padding => panic!("padding must follow the source marker"),
             Frame::Datagram(_) => has_datagram = true,
             _ => {}
@@ -605,7 +624,7 @@ fn fec_timed_repair_with_padding_and_mtu_reduction() {
     pair.drive_server();
     let payload = pair.server.captured_packets.pop().unwrap();
     let mut frames = frame::Iter::new(payload.into()).unwrap();
-    let Frame::RepairSymbol(repair) = frames.next().unwrap().unwrap() else {
+    let Frame::Fec(fec::Frame::RepairSymbol(repair)) = frames.next().unwrap().unwrap() else {
         panic!("expected repair followed by zero padding");
     };
     assert_eq!(repair.k_eff, 1);
@@ -794,8 +813,8 @@ fn fec_recovered_validation_and_no_control_replay() {
     conn.test_recovered_payload(controls).unwrap();
     assert_eq!(conn.stats().path.rtt, before.path.rtt);
     assert_eq!(conn.stats().path.cwnd, before.path.cwnd);
-    assert!(frame::validate_recovered(Bytes::from_static(b"\x30a\0")).is_err());
-    assert!(frame::validate_recovered(Bytes::from_static(b"\x31\x01a\0")).is_ok());
+    assert!(fec::validate_recovered(Bytes::from_static(b"\x30a\0")).is_err());
+    assert!(fec::validate_recovered(Bytes::from_static(b"\x31\x01a\0")).is_ok());
     conn.test_recovered_payload(Bytes::from_static(&[0x0b, 2, 3, b'a', b'b', b'c', 0, 0]))
         .unwrap();
     assert_eq!(

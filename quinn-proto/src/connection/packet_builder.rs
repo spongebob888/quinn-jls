@@ -212,15 +212,18 @@ impl PacketBuilder {
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
         let space_id = self.space;
-        let payload_start = self.partial_encode.start + self.partial_encode.header_len;
         if let Some(sent) = &sent
             && sent.fec_source
-            && buffer.len() + frame::SourceSymbolId::SIZE <= self.max_size
-            && let Some(fec) = &mut conn.fec
-            && let Some(id) = fec.protect(now, &buffer[payload_start..], &sent.stream_frames)
         {
-            id.encode(buffer);
-            conn.stats.frame_tx.source_symbol_id += 1;
+            let payload_start = self.partial_encode.start + self.partial_encode.header_len;
+            conn.fec.protect_packet(
+                now,
+                buffer,
+                payload_start,
+                self.max_size,
+                &sent.stream_frames,
+                &mut conn.stats.frame_tx,
+            );
         }
         // Add packet padding after the source marker or repair symbol, not to the coded source.
         let (size, padded) = self.finish(conn, now, buffer);
@@ -290,23 +293,11 @@ impl PacketBuilder {
         );
 
         #[cfg(any(test, feature = "__test-fec"))]
-        let classification = if self.short_header && conn.config.fec_packet_observer.is_some() {
-            let payload = Bytes::copy_from_slice(
-                &buffer[self.partial_encode.start + self.partial_encode.header_len..],
-            );
-            let mut source = false;
-            let mut repair = false;
-            for frame in frame::Iter::new(payload).expect("outgoing frame payload") {
-                match frame.expect("outgoing frame") {
-                    frame::Frame::SourceSymbolId(_) => source = true,
-                    frame::Frame::RepairSymbol(_) => repair = true,
-                    _ => {}
-                }
-            }
-            Some((source, repair))
-        } else {
-            None
-        };
+        let fec_observation = crate::fec::PacketObservation::begin(
+            self.short_header,
+            &conn.config.fec_packet_observer,
+            &buffer[self.partial_encode.start + self.partial_encode.header_len..],
+        );
         buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut buffer[encode_start..];
@@ -318,13 +309,7 @@ impl PacketBuilder {
 
         let len = buffer.len() - encode_start;
         #[cfg(any(test, feature = "__test-fec"))]
-        if let Some((source, repair)) = classification {
-            conn.config.fec_packet_observer.as_ref().unwrap()(
-                &buffer[encode_start..],
-                source,
-                repair,
-            );
-        }
+        fec_observation.finish(&conn.config.fec_packet_observer, &buffer[encode_start..]);
         conn.config.qlog_sink.emit_packet_sent(
             self.exact_number,
             len,

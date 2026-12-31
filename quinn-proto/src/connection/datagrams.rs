@@ -79,7 +79,7 @@ impl Datagrams<'_> {
         // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
         // datagrams to suffer avoidable packet loss.
         let path_budget = usize::from(self.conn.path.current_mtu())
-            .saturating_sub(self.conn.predict_1rtt_overhead(None) + self.conn.fec_source_reserve())
+            .saturating_sub(self.conn.predict_1rtt_overhead(None) + self.conn.fec.source_reserve())
             as u64;
         let peer_budget = self.conn.peer_params.max_datagram_frame_size?.into_inner();
         let budget = peer_budget.min(path_budget);

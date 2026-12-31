@@ -64,9 +64,7 @@ impl FrameStats {
     pub(crate) fn record(&mut self, frame: &Frame) {
         match frame {
             Frame::Padding => {}
-            Frame::SourceSymbolId(_) => self.source_symbol_id += 1,
-            Frame::RepairSymbol(_) => self.repair_symbol += 1,
-            Frame::RepairAck(_) => self.repair_ack += 1,
+            Frame::Fec(frame) => frame.record_stat(self),
             Frame::Ping => self.ping += 1,
             Frame::Ack(_) => self.acks += 1,
             Frame::ResetStream(_) => self.reset_stream += 1,

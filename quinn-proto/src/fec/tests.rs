@@ -1,5 +1,6 @@
-use super::*;
-use crate::{Dir, Duration, Side, StreamId};
+use super::{codec, config::*, frame::*, state::*};
+use crate::{Dir, Duration, Instant, Side, StreamId, frame::StreamMeta};
+use bytes::Bytes;
 
 fn state(n: u8, k: u8, ms: u64) -> State {
     let config = FecConfig::new(n, k, Duration::from_millis(ms)).unwrap();
@@ -594,4 +595,17 @@ fn out_of_order_receive_blocks_and_pooled_source_reuse() {
     )
     .unwrap();
     assert_eq!(check_bytes(&rx), 0);
+}
+
+#[test]
+fn legacy_fec_parameters_are_ignored_and_not_emitted() {
+    use crate::transport_parameters::TransportParameters;
+    use hex_literal::hex;
+    let encoded = hex!("80fece01 03 02 08 0b 80fecd02 02 01 0b 80fecb02 01 04");
+    let params = TransportParameters::read(Side::Server, &mut &encoded[..]).unwrap();
+    let mut out = Vec::new();
+    params.write(&mut out);
+    for id in [hex!("80fece01"), hex!("80fecd02"), hex!("80fecb02")] {
+        assert!(!out.windows(id.len()).any(|w| w == id));
+    }
 }

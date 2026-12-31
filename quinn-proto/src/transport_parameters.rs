@@ -741,18 +741,6 @@ mod test {
     use super::*;
 
     #[test]
-    fn legacy_fec_parameters_are_ignored_and_not_emitted() {
-        use hex_literal::hex;
-        let encoded = hex!("80fece01 03 02 08 0b 80fecd02 02 01 0b 80fecb02 01 04");
-        let params = TransportParameters::read(Side::Server, &mut &encoded[..]).unwrap();
-        let mut out = Vec::new();
-        params.write(&mut out);
-        for id in [hex!("80fece01"), hex!("80fecd02"), hex!("80fecb02")] {
-            assert!(!out.windows(id.len()).any(|w| w == id));
-        }
-    }
-
-    #[test]
     fn coding() {
         let mut buf = Vec::new();
         let params = TransportParameters {

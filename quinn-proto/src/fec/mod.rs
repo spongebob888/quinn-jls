@@ -1,1113 +1,346 @@
-//! ShadowQUIC FEC state, independent of packet acknowledgment and congestion state.
+//! ShadowQUIC FEC module and connection integration hooks.
 #[cfg(test)]
 mod bench;
 mod codec;
 mod config;
+mod frame;
+mod state;
 #[cfg(test)]
 mod tests;
+
+use std::mem;
+
+use bytes::Bytes;
+use tracing::warn;
+
+use crate::{Instant, TransportError, connection::FrameStats, frame::StreamMeta};
+
 pub(crate) use config::DirectionalConfig;
+#[cfg(any(test, feature = "__test-fec"))]
+pub(crate) use config::PacketObserver;
 pub use config::{FecConfig, FecError};
+#[cfg(any(test, feature = "__test-fec"))]
+pub(crate) use frame::PacketObservation;
+#[cfg(test)]
+pub(crate) use frame::{SourceSymbolId, validate_recovered};
+pub(crate) use frame::{Frame, RecoveredFrame, deliver_recovered_payload};
+pub use state::FecStats;
 
-use std::{collections::VecDeque, ops::Index};
+use frame::{REPAIR_ACK_SIZE, encode_repair_ack, scan_incoming_packet};
+#[cfg(not(test))]
+use frame::{SourceSymbolId, validate_recovered};
+use state::{Recovery, State};
 
-use bytes::{Bytes, BytesMut};
-
-use crate::{
-    Instant, TransportError,
-    frame::{MAX_FEC_BLOCK, RepairSymbol, SourceSymbolId, StreamMeta},
-};
-
-const BLOCK_ID_MODULUS: u64 = MAX_FEC_BLOCK + 1;
-const HALF_BLOCK_ID_RANGE: u64 = BLOCK_ID_MODULUS / 2;
-const MAX_BLOCKS: usize = 32;
-const MAX_METADATA: usize = 256;
-const MAX_BYTES: usize = 4 * 1024 * 1024;
-const MAX_WORK: usize = 128 * 1024 * 1024;
-const SOURCE_OVERHEAD: usize = 64;
-const REPAIR_OVERHEAD: usize = 128;
-const MAX_POOLED_SOURCE_VECS: usize = 4;
-
-/// Statistics for FEC traffic and recovery, not network packet acknowledgments.
-#[derive(Default, Debug, Clone, Copy)]
-#[non_exhaustive]
-pub struct FecStats {
-    /// Protected source symbols sent.
-    pub sources_tx: u64,
-    /// Source markers received over the network.
-    pub sources_rx: u64,
-    /// Repair symbols sent.
-    pub repairs_tx: u64,
-    /// Repair symbols received over the network.
-    pub repairs_rx: u64,
-    /// Missing source symbols reconstructed.
-    pub recovered: u64,
-    /// Blocks retired without all sources or sufficient independent repairs.
-    pub failed_blocks: u64,
-    /// Blocks/repairs discarded because of resource or lifetime limits.
-    pub evicted: u64,
+/// Per-packet transmit plan returned by [`Controller::populate_packet`].
+pub(crate) enum PacketPlan {
+    /// A standalone repair symbol was written; no further frames should be added.
+    RepairWritten,
+    /// Continue populating a normal packet.
+    Continue {
+        /// Bytes reserved at the packet tail for a source symbol ID.
+        reserve: usize,
+        /// Whether a `REPAIR_ACK` frame was written into the packet.
+        wrote_ack: bool,
+    },
 }
 
-/// Compact sorted map of received repair symbols `(row_index, payload)` for a single block.
-/// Avoids `BTreeMap` heap node allocations while preserving sorted `u8` row iteration.
+/// Per-packet FEC receive context produced by [`Controller::on_packet_received`].
 #[derive(Default)]
-struct RepairList {
-    entries: Vec<(u8, Bytes)>,
+pub(crate) struct PacketRx {
+    source_end: usize,
+    suppress_datagrams: bool,
+    recovered: Option<Recovery>,
 }
 
-impl RepairList {
+impl PacketRx {
+    /// Whether a `DATAGRAM` ending at `offset` should be delivered to the application.
     #[inline]
-    fn len(&self) -> usize {
-        self.entries.len()
+    pub(crate) fn should_deliver_datagram(&self, offset: usize) -> bool {
+        !self.suppress_datagrams || offset > self.source_end
     }
 
+    /// Validate and deliver any recovered application frames, returning the recovered block ID
+    /// for feedback queuing.
     #[inline]
-    fn get(&self, index: &u8) -> Option<&Bytes> {
-        let pos = self.entries.binary_search_by_key(index, |(r, _)| *r).ok()?;
-        Some(&self.entries[pos].1)
-    }
-
-    fn insert(&mut self, index: u8, data: Bytes) {
-        if self.entries.last().is_none_or(|(last, _)| *last < index) {
-            self.entries.push((index, data));
-            return;
-        }
-        match self.entries.binary_search_by_key(&index, |(r, _)| *r) {
-            Ok(pos) => self.entries[pos].1 = data,
-            Err(pos) => self.entries.insert(pos, (index, data)),
-        }
-    }
-
-    #[inline]
-    fn values(&self) -> impl Iterator<Item = &Bytes> {
-        self.entries.iter().map(|(_, b)| b)
-    }
-
-    #[inline]
-    fn iter(&self) -> impl Iterator<Item = (&u8, &Bytes)> {
-        self.entries.iter().map(|(r, b)| (r, b))
-    }
-}
-
-struct ReceiveBlock {
-    deadline: Instant,
-    // Budget charge for the block, source slots, and stored symbols.
-    bytes: usize,
-    sources: Vec<Option<Bytes>>,
-    present_sources: usize,
-    highest_source: Option<u64>,
-    repair_bound: Option<u64>,
-    k_eff: Option<usize>,
-    min_repair_width: Option<usize>,
-    repairs: RepairList,
-}
-
-impl ReceiveBlock {
-    #[inline]
-    fn repair_width(&self) -> Option<usize> {
-        self.min_repair_width
-    }
-}
-
-/// Contiguous sorted ledger of active receive blocks (bounded by `MAX_BLOCKS = 32`).
-#[derive(Default)]
-struct ReceiveLedger {
-    entries: VecDeque<(u64, ReceiveBlock)>,
-}
-
-impl ReceiveLedger {
-    #[inline]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn find_index(&self, id: u64) -> Result<usize, usize> {
-        if let Some((last_id, _)) = self.entries.back() {
-            if id > *last_id {
-                return Err(self.entries.len());
-            }
-            if id == *last_id {
-                return Ok(self.entries.len() - 1);
-            }
-        }
-        if let Some((first_id, _)) = self.entries.front() {
-            if id < *first_id {
-                return Err(0);
-            }
-            if id == *first_id {
-                return Ok(0);
-            }
-        }
-        let (a, b) = self.entries.as_slices();
-        if let Some((last_a, _)) = a.last()
-            && id <= *last_a
-        {
-            return a.binary_search_by_key(&id, |(k, _)| *k);
-        }
-        match b.binary_search_by_key(&id, |(k, _)| *k) {
-            Ok(idx) => Ok(a.len() + idx),
-            Err(idx) => Err(a.len() + idx),
-        }
-    }
-
-    #[inline]
-    fn contains_key(&self, id: &u64) -> bool {
-        self.find_index(*id).is_ok()
-    }
-
-    #[inline]
-    fn get(&self, id: &u64) -> Option<&ReceiveBlock> {
-        let idx = self.find_index(*id).ok()?;
-        Some(&self.entries[idx].1)
-    }
-
-    #[inline]
-    fn get_mut(&mut self, id: &u64) -> Option<&mut ReceiveBlock> {
-        let idx = self.find_index(*id).ok()?;
-        Some(&mut self.entries[idx].1)
-    }
-
-    fn or_insert_with(&mut self, id: u64, f: impl FnOnce() -> ReceiveBlock) -> &mut ReceiveBlock {
-        match self.find_index(id) {
-            Ok(idx) => &mut self.entries[idx].1,
-            Err(pos) => {
-                let block = f();
-                if pos == self.entries.len() {
-                    self.entries.push_back((id, block));
-                } else if pos == 0 {
-                    self.entries.push_front((id, block));
-                } else {
-                    self.entries.insert(pos, (id, block));
-                }
-                &mut self.entries[pos].1
-            }
-        }
-    }
-
-    fn remove(&mut self, id: &u64) -> Option<ReceiveBlock> {
-        let idx = self.find_index(*id).ok()?;
-        if idx == 0 {
-            self.entries.pop_front().map(|(_, b)| b)
-        } else if idx + 1 == self.entries.len() {
-            self.entries.pop_back().map(|(_, b)| b)
-        } else {
-            self.entries.remove(idx).map(|(_, b)| b)
-        }
-    }
-
-    #[inline]
-    fn values(&self) -> impl Iterator<Item = &ReceiveBlock> {
-        self.entries.iter().map(|(_, b)| b)
-    }
-
-    #[inline]
-    fn iter(&self) -> impl Iterator<Item = (&u64, &ReceiveBlock)> {
-        self.entries.iter().map(|(k, b)| (k, b))
-    }
-}
-
-impl Index<&u64> for ReceiveLedger {
-    type Output = ReceiveBlock;
-
-    fn index(&self, id: &u64) -> &Self::Output {
-        self.get(id).expect("ReceiveBlock not found")
-    }
-}
-
-struct SentBlock {
-    deadline: Instant,
-    // Largest peer packet number received when the first repair was sent.
-    feedback_after: Option<u64>,
-    streams: Vec<StreamMeta>,
-}
-
-impl SentBlock {
-    fn bytes(&self) -> usize {
-        128 + self.streams.capacity() * size_of::<StreamMeta>()
-    }
-}
-
-/// Monotonic ring-backed ledger of sealed transmit blocks (bounded by `MAX_METADATA = 256`).
-/// Gives $O(1)$ front expiration, $O(1)$ minimum deadline lookup, and $O(1)$ back lookup on send.
-#[derive(Default)]
-struct SentLedger {
-    entries: VecDeque<(u64, SentBlock)>,
-}
-
-impl SentLedger {
-    #[inline]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn find_index(&self, id: u64) -> Result<usize, usize> {
-        if let Some((last_id, _)) = self.entries.back() {
-            if id > *last_id {
-                return Err(self.entries.len());
-            }
-            if id == *last_id {
-                return Ok(self.entries.len() - 1);
-            }
-        }
-        if let Some((first_id, _)) = self.entries.front() {
-            if id < *first_id {
-                return Err(0);
-            }
-            if id == *first_id {
-                return Ok(0);
-            }
-        }
-        let (a, b) = self.entries.as_slices();
-        if let Some((last_a, _)) = a.last()
-            && id <= *last_a
-        {
-            return a.binary_search_by_key(&id, |(k, _)| *k);
-        }
-        match b.binary_search_by_key(&id, |(k, _)| *k) {
-            Ok(idx) => Ok(a.len() + idx),
-            Err(idx) => Err(a.len() + idx),
-        }
-    }
-
-    #[cfg(test)]
-    fn contains_key(&self, id: &u64) -> bool {
-        self.find_index(*id).is_ok()
-    }
-
-    #[inline]
-    fn get(&self, id: &u64) -> Option<&SentBlock> {
-        let idx = self.find_index(*id).ok()?;
-        Some(&self.entries[idx].1)
-    }
-
-    #[inline]
-    fn get_mut(&mut self, id: &u64) -> Option<&mut SentBlock> {
-        let idx = self.find_index(*id).ok()?;
-        Some(&mut self.entries[idx].1)
-    }
-
-    fn insert(&mut self, id: u64, block: SentBlock) {
-        match self.find_index(id) {
-            Ok(idx) => self.entries[idx].1 = block,
-            Err(pos) => {
-                if pos == self.entries.len() {
-                    self.entries.push_back((id, block));
-                } else {
-                    self.entries.insert(pos, (id, block));
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn pop_first(&mut self) -> Option<(u64, SentBlock)> {
-        self.entries.pop_front()
-    }
-
-    fn remove(&mut self, id: &u64) -> Option<SentBlock> {
-        let idx = self.find_index(*id).ok()?;
-        if idx == 0 {
-            self.entries.pop_front().map(|(_, b)| b)
-        } else if idx + 1 == self.entries.len() {
-            self.entries.pop_back().map(|(_, b)| b)
-        } else {
-            self.entries.remove(idx).map(|(_, b)| b)
-        }
-    }
-
-    #[inline]
-    fn front_deadline(&self) -> Option<Instant> {
-        self.entries.front().map(|(_, b)| b.deadline)
-    }
-
-    #[inline]
-    fn expire_before(&mut self, now: Instant, retained_bytes: &mut usize) {
-        // Deadlines are assigned monotonically (`now + config.lifetime()`).
-        while self.entries.front().is_some_and(|(_, b)| b.deadline <= now) {
-            let (_, expired) = self.entries.pop_front().unwrap();
-            *retained_bytes -= expired.bytes();
-        }
-    }
-
-    #[cfg(test)]
-    fn values(&self) -> impl Iterator<Item = &SentBlock> {
-        self.entries.iter().map(|(_, b)| b)
-    }
-}
-
-/// Zero-node-allocation sorted ring set of recently retired receive block IDs (`<= MAX_METADATA`).
-#[derive(Default)]
-struct RetiredSet {
-    entries: VecDeque<u64>,
-}
-
-impl RetiredSet {
-    #[inline]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[inline]
-    fn contains(&self, id: &u64) -> bool {
-        let target = *id;
-        if let Some(&last) = self.entries.back() {
-            if target > last {
-                return false;
-            }
-            if target == last {
-                return true;
-            }
-        } else {
-            return false;
-        }
-        if let Some(&first) = self.entries.front() {
-            if target < first {
-                return false;
-            }
-            if target == first {
-                return true;
-            }
-        }
-        let (a, b) = self.entries.as_slices();
-        if a.last().is_some_and(|&last_a| target <= last_a) {
-            a.binary_search(&target).is_ok()
-        } else {
-            b.binary_search(&target).is_ok()
-        }
-    }
-
-    fn insert(&mut self, id: u64) {
-        if let Some(&last) = self.entries.back() {
-            if id > last {
-                self.entries.push_back(id);
-                return;
-            }
-            if id == last {
-                return;
-            }
-        } else {
-            self.entries.push_back(id);
-            return;
-        }
-        let (a, b) = self.entries.as_slices();
-        let pos = if a.last().is_some_and(|&last_a| id <= last_a) {
-            match a.binary_search(&id) {
-                Ok(_) => return,
-                Err(idx) => idx,
-            }
-        } else {
-            match b.binary_search(&id) {
-                Ok(_) => return,
-                Err(idx) => a.len() + idx,
-            }
-        };
-        if pos == 0 {
-            self.entries.push_front(id);
-        } else {
-            self.entries.insert(pos, id);
-        }
-    }
-
-    #[inline]
-    fn pop_first(&mut self) -> Option<u64> {
-        self.entries.pop_front()
-    }
-}
-
-/// Contiguous sorted ledger of recovered block dedup masks (`<= MAX_METADATA`).
-#[derive(Default)]
-struct RecoveredLedger {
-    entries: VecDeque<(u64, (u64, [u64; 4]))>,
-}
-
-impl RecoveredLedger {
-    #[inline]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn find_index(&self, id: u64) -> Result<usize, usize> {
-        if let Some((last_id, _)) = self.entries.back() {
-            if id > *last_id {
-                return Err(self.entries.len());
-            }
-            if id == *last_id {
-                return Ok(self.entries.len() - 1);
-            }
-        }
-        let (a, b) = self.entries.as_slices();
-        if a.last().is_some_and(|(last_a, _)| id <= *last_a) {
-            a.binary_search_by_key(&id, |(k, _)| *k)
-        } else {
-            match b.binary_search_by_key(&id, |(k, _)| *k) {
-                Ok(idx) => Ok(a.len() + idx),
-                Err(idx) => Err(a.len() + idx),
-            }
-        }
-    }
-
-    #[inline]
-    fn get(&self, id: &u64) -> Option<&(u64, [u64; 4])> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let idx = self.find_index(*id).ok()?;
-        Some(&self.entries[idx].1)
-    }
-
-    fn insert(&mut self, id: u64, val: (u64, [u64; 4])) {
-        match self.find_index(id) {
-            Ok(idx) => self.entries[idx].1 = val,
-            Err(pos) => {
-                if pos == self.entries.len() {
-                    self.entries.push_back((id, val));
-                } else {
-                    self.entries.insert(pos, (id, val));
-                }
-            }
-        }
-    }
-
-    #[inline]
-    fn retain_above(&mut self, dedup_floor: u64) {
-        if self.entries.is_empty() {
-            return;
-        }
-        self.entries.retain(|(_, (bound, _))| *bound > dedup_floor);
-    }
-}
-
-pub(crate) struct Recovery {
-    pub(crate) block: u64,
-    pub(crate) payloads: Vec<Bytes>,
-}
-
-pub(crate) struct State {
-    pub(crate) config: DirectionalConfig,
-    // Internal block sequences are extended beyond the 32-bit wire IDs.
-    next_block: u64,
-    highest_receive_block: u64,
-    send_deadline: Option<Instant>,
-    sources: Vec<Bytes>,
-    tx_arena: BytesMut,
-    tx_plan: Option<codec::EncoderPlan>,
-    source_bytes: usize,
-    streams: Vec<StreamMeta>,
-    // Budget charge for pending repairs and the sent and receive block maps.
-    retained_bytes: usize,
-    // Pending repairs retain their extended block sequence until sent.
-    pending: VecDeque<(Instant, RepairSymbol)>,
-    sent: SentLedger,
-    receive: ReceiveLedger,
-    free_source_vecs: Vec<Vec<Option<Bytes>>>,
-    retired: RetiredSet,
-    floor: u64,
-    // Indexes reconstructed locally and the exclusive upper bound on their packet numbers.
-    recovered: RecoveredLedger,
-    feedback: VecDeque<(Instant, u64)>,
-    work: usize,
-    pub(crate) stats: FecStats,
-}
-
-impl State {
-    pub(crate) fn new(config: DirectionalConfig) -> Self {
-        Self {
-            config,
-            next_block: 0,
-            highest_receive_block: 0,
-            send_deadline: None,
-            sources: Vec::new(),
-            tx_arena: BytesMut::new(),
-            tx_plan: None,
-            source_bytes: 0,
-            streams: Vec::new(),
-            retained_bytes: 0,
-            pending: VecDeque::new(),
-            sent: SentLedger::default(),
-            receive: ReceiveLedger::default(),
-            free_source_vecs: Vec::new(),
-            retired: RetiredSet::default(),
-            floor: 0,
-            recovered: RecoveredLedger::default(),
-            feedback: VecDeque::new(),
-            work: MAX_WORK,
-            stats: FecStats::default(),
-        }
-    }
-
-    pub(crate) fn reset_work(&mut self) {
-        self.work = MAX_WORK;
-    }
-
-    pub(crate) fn reserve(&self) -> usize {
-        if self.config.tx.is_some() {
-            SourceSymbolId::SIZE
-        } else {
-            0
-        }
-    }
-
-    pub(crate) fn protect(
-        &mut self,
-        now: Instant,
-        data: &[u8],
-        streams: &[StreamMeta],
-    ) -> Option<SourceSymbolId> {
-        let config = self.config.tx?;
-        if data.is_empty() {
-            return None;
-        }
-        let source_bytes = data.len() + SOURCE_OVERHEAD;
-        if self
-            .bytes()
-            .saturating_add(source_bytes + 2 * size_of_val(streams))
-            > MAX_BYTES
-        {
-            self.stats.evicted += 1;
-            return None;
-        }
-        let id = SourceSymbolId {
-            index: self.sources.len() as u8,
-            block: self.next_block & MAX_FEC_BLOCK,
-        };
-        // Allocate from a reusable `BytesMut` arena; once `seal` clears `self.sources`,
-        // `tx_arena` reclaims its backing capacity in-place with zero per-packet `malloc`.
-        self.tx_arena.reserve(data.len());
-        self.tx_arena.extend_from_slice(data);
-        self.sources.push(self.tx_arena.split().freeze());
-        self.source_bytes += source_bytes;
-
-        // Coalesce contiguous stream ranges on the same stream ID to keep `SentBlock::streams` compact.
-        for meta in streams {
-            if let Some(last) = self.streams.last_mut()
-                && last.id == meta.id
-                && last.offsets.end == meta.offsets.start
-                && !last.fin
-            {
-                last.offsets.end = meta.offsets.end;
-                last.fin = meta.fin;
-            } else {
-                self.streams.push(meta.clone());
-            }
-        }
-
-        self.stats.sources_tx += 1;
-        self.send_deadline
-            .get_or_insert_with(|| now.checked_add(config.flush_timeout).unwrap_or(now));
-        if self.sources.len() == config.k as usize || config.flush_timeout.is_zero() {
-            self.seal(now);
-        }
-        Some(id)
-    }
-
-    fn seal(&mut self, now: Instant) {
-        self.send_deadline = None;
-        if self.sources.is_empty() {
-            return;
-        }
-        let config = self
-            .config
-            .tx
-            .expect("nonempty FEC block requires transmit configuration");
-        let block = self.next_block;
-        self.next_block += 1;
-        let k = config.k;
-        let k_eff = self.sources.len();
-        let count = config.repair_count(k_eff);
-        let width = self.sources.iter().map(Bytes::len).max().unwrap();
-        let cost = count * k_eff * (width + 32);
-        let repair_bytes = count * (width + REPAIR_OVERHEAD);
-        if cost <= self.work
-            && self.pending.len() + count <= MAX_METADATA
-            && self.bytes() + repair_bytes <= MAX_BYTES
-        {
-            self.work -= cost;
-            let deadline = now.checked_add(config.lifetime()).unwrap_or(now);
-            let max_repairs = usize::from(config.n - k);
-            let plan = match &mut self.tx_plan {
-                Some(plan) if plan.matches(k, max_repairs) => plan,
-                slot => slot.insert(codec::EncoderPlan::new(k, max_repairs)),
-            };
-            for (i, data) in plan
-                .encode(count, &self.sources, width)
-                .into_iter()
-                .enumerate()
-            {
-                self.pending.push_back((
-                    deadline,
-                    RepairSymbol {
-                        k_eff: k_eff as u8,
-                        index: k + i as u8,
-                        block,
-                        data,
-                    },
-                ));
-            }
-            self.retained_bytes += repair_bytes;
-            if !self.streams.is_empty() {
-                if self.sent.len() == MAX_METADATA {
-                    self.retained_bytes -= self.sent.pop_first().unwrap().1.bytes();
-                }
-                let entry = SentBlock {
-                    deadline,
-                    feedback_after: None,
-                    streams: std::mem::take(&mut self.streams),
-                };
-                self.retained_bytes += entry.bytes();
-                self.sent.insert(block, entry);
-            }
-        } else {
-            self.stats.evicted += 1;
-            self.streams = Vec::new();
-        }
-        self.sources.clear();
-        self.source_bytes = 0;
-    }
-
-    pub(crate) fn has_repair(&self, capacity: usize) -> bool {
-        self.pending
-            .front()
-            .is_some_and(|(_, x)| x.size() <= capacity)
-    }
-
-    pub(crate) fn pop_repair(
-        &mut self,
-        capacity: usize,
-        largest_peer_pn: u64,
-    ) -> Option<RepairSymbol> {
-        if !self.has_repair(capacity) {
-            return None;
-        }
-        let (_, mut repair) = self.pending.pop_front()?;
-        self.retained_bytes -= repair.data.len() + REPAIR_OVERHEAD;
-        if let Some(block) = self.sent.get_mut(&repair.block) {
-            block.feedback_after.get_or_insert(largest_peer_pn);
-        }
-        repair.block &= MAX_FEC_BLOCK;
-        self.stats.repairs_tx += 1;
-        Some(repair)
-    }
-
-    pub(crate) fn discard_oversize(&mut self, capacity: usize) {
-        if self
-            .pending
-            .iter()
-            .all(|(_, repair)| repair.size() <= capacity)
-        {
-            return;
-        }
-        self.retain_pending(|_, repair| repair.size() <= capacity);
-    }
-
-    fn retain_pending(&mut self, mut keep: impl FnMut(Instant, &RepairSymbol) -> bool) {
-        let before = self.pending.len();
-        self.pending.retain(|(deadline, repair)| {
-            let keep = keep(*deadline, repair);
-            if !keep {
-                self.retained_bytes -= repair.data.len() + REPAIR_OVERHEAD;
-            }
-            keep
-        });
-        self.stats.evicted += (before - self.pending.len()) as u64;
-    }
-
-    pub(crate) fn ack(
-        &mut self,
-        now: Instant,
-        pn: u64,
-        wire_block: u64,
-    ) -> Result<Vec<StreamMeta>, TransportError> {
-        if self.config.tx.is_none() {
-            return Err(TransportError::PROTOCOL_VIOLATION("inactive FEC feedback"));
-        }
-        let Some(last) = self.next_block.checked_sub(1) else {
-            return Ok(Vec::new());
-        };
-        // Feedback refers to the local transmit sequence, not the peer's source blocks.
-        // Use the last sealed block as the reference, even if feedback has been sparse.
-        let block = reconstruct_block_id(wire_block, last);
-        if self.sent.get(&block).is_some_and(|b| {
-            // An old, reordered ACK must not acknowledge a newer use of the same ID.
-            b.feedback_after
-                .is_some_and(|after| block < BLOCK_ID_MODULUS || pn > after)
-                && now < b.deadline
-        }) {
-            let entry = self.sent.remove(&block).unwrap();
-            self.retained_bytes -= entry.bytes();
-            return Ok(entry.streams);
-        }
-        Ok(Vec::new())
-    }
-
-    pub(crate) fn queue_ack(&mut self, now: Instant, recovery: u64) {
-        if let Some(config) = self.config.rx
-            && self.feedback.len() < MAX_BLOCKS
-        {
-            let deadline = now.checked_add(config.lifetime()).unwrap_or(now);
-            self.feedback.push_back((deadline, recovery));
-        }
-    }
-
-    pub(crate) fn has_ack(&self) -> bool {
-        !self.feedback.is_empty()
-    }
-
-    pub(crate) fn pop_ack(&mut self) -> Option<u64> {
-        self.feedback
-            .pop_front()
-            .map(|(_, block)| block & MAX_FEC_BLOCK)
-    }
-
-    fn bytes(&self) -> usize {
-        self.retained_bytes + self.source_bytes + self.streams.capacity() * size_of::<StreamMeta>()
-    }
-
-    fn extend_receive_block(&mut self, wire_block: u64) -> u64 {
-        let block = reconstruct_block_id(wire_block, self.highest_receive_block);
-        self.highest_receive_block = self.highest_receive_block.max(block);
-        block
-    }
-
-    fn recycle_source_vec(&mut self, mut sources: Vec<Option<Bytes>>) {
-        if self.free_source_vecs.len() < MAX_POOLED_SOURCE_VECS {
-            sources.clear();
-            self.free_source_vecs.push(sources);
-        }
-    }
-
-    fn retire(&mut self, id: u64) {
-        if let Some(block) = self.receive.remove(&id) {
-            self.retained_bytes -= block.bytes;
-            self.recycle_source_vec(block.sources);
-        }
-        if id >= self.floor {
-            self.retired.insert(id);
-        }
-        if self.retired.len() > MAX_METADATA {
-            self.floor = self.retired.pop_first().unwrap() + 1;
-            while self
-                .receive
-                .entries
-                .front()
-                .is_some_and(|(front_id, _)| *front_id < self.floor)
-            {
-                let (_, block) = self.receive.entries.pop_front().unwrap();
-                self.retained_bytes -= block.bytes;
-                self.recycle_source_vec(block.sources);
-            }
-        }
-    }
-
-    fn admit(&mut self, now: Instant, id: u64, extra: usize, config: FecConfig) -> bool {
-        if id < self.floor || self.retired.contains(&id) {
-            return false;
-        }
-        let exists = self.receive.contains_key(&id);
-        let block_bytes = if exists {
-            0
-        } else {
-            256 + config.k as usize * size_of::<Option<Bytes>>()
-        };
-        if (!exists && self.receive.len() >= MAX_BLOCKS)
-            || self.bytes() + extra + block_bytes + REPAIR_OVERHEAD > MAX_BYTES
-        {
-            self.retire(id);
-            self.stats.evicted += 1;
-            return false;
-        }
-        if !exists {
-            let mut sources = self.free_source_vecs.pop().unwrap_or_default();
-            sources.resize(config.k as usize, None);
-            let deadline = now.checked_add(config.lifetime()).unwrap_or(now);
-            self.retained_bytes += block_bytes;
-            self.receive.or_insert_with(id, || ReceiveBlock {
-                deadline,
-                bytes: block_bytes,
-                sources,
-                present_sources: 0,
-                highest_source: None,
-                repair_bound: None,
-                k_eff: None,
-                min_repair_width: None,
-                repairs: RepairList::default(),
-            });
-        }
-        true
-    }
-
-    pub(crate) fn prune_recovered(&mut self, dedup_floor: u64) {
-        self.recovered.retain_above(dedup_floor);
-    }
-
-    pub(crate) fn source(
-        &mut self,
-        now: Instant,
-        pn: u64,
-        id: SourceSymbolId,
-        data: Bytes,
-    ) -> Result<(bool, Option<Recovery>), TransportError> {
-        let Some(config) = self.config.rx else {
-            return Err(TransportError::PROTOCOL_VIOLATION("inactive FEC source"));
-        };
-        self.stats.sources_rx += 1;
-        let i = id.index as usize;
-        if i >= config.k as usize {
-            return Err(invalid("invalid FEC source ID"));
-        }
-        let block = self.extend_receive_block(id.block);
-        if let Some((bound, mask)) = self.recovered.get(&block)
-            && mask[i / 64] & (1 << (i % 64)) != 0
-        {
-            if pn >= *bound {
-                return Err(invalid("original FEC symbol sent after repair"));
-            }
-            return Ok((true, None));
-        }
-        if let Some(b) = self.receive.get(&block) {
-            if b.k_eff.is_some_and(|k| i >= k)
-                || b.repair_bound.is_some_and(|r| pn >= r)
-                || b.repair_width().is_some_and(|width| data.len() > width)
-            {
-                return Err(invalid("inconsistent FEC source"));
-            }
-            if let Some(existing) = &b.sources[i] {
-                if existing != &data {
-                    return Err(invalid("conflicting FEC source"));
-                }
-                return Ok((true, None));
-            }
-        }
-        let data_len = data.len();
-        if !self.admit(now, block, data_len, config) {
-            return Ok((false, None));
-        }
-        let b = self.receive.get_mut(&block).unwrap();
-        let target_k = b.k_eff.unwrap_or(config.k as usize);
-        if b.present_sources + 1 == target_k {
-            // Fast path: the arriving source completes the block with zero missing slots,
-            // so retire immediately without storing `data` or scanning `sources`.
-            self.retire(block);
-            return Ok((false, None));
-        }
-        b.highest_source = Some(pn.max(b.highest_source.unwrap_or(0)));
-        b.sources[i] = Some(data);
-        b.present_sources += 1;
-        b.bytes += data_len;
-        self.retained_bytes += data_len;
-        Ok((false, self.try_recover(block, config.k)))
-    }
-
-    pub(crate) fn repair(
-        &mut self,
-        now: Instant,
-        pn: u64,
-        symbol: RepairSymbol,
-    ) -> Result<Option<Recovery>, TransportError> {
-        let Some(config) = self.config.rx else {
-            return Err(TransportError::PROTOCOL_VIOLATION("inactive FEC repair"));
-        };
-        self.stats.repairs_rx += 1;
-        let k_eff = symbol.k_eff as usize;
-        if k_eff == 0
-            || symbol.k_eff > config.k
-            || !(config.k..config.n).contains(&symbol.index)
-            || symbol.data.is_empty()
-        {
-            return Err(invalid("invalid FEC repair dimensions"));
-        }
-        let block = self.extend_receive_block(symbol.block);
-        let incoming_len = symbol.data.len();
-        if let Some(b) = self.receive.get(&block) {
-            if b.k_eff.is_some_and(|k| k != k_eff)
-                || b.highest_source.is_some_and(|s| s >= pn)
-                || b.sources[k_eff..].iter().any(Option::is_some)
-                || b.sources.iter().flatten().any(|s| s.len() > incoming_len)
-            {
-                return Err(invalid("inconsistent FEC repair"));
-            }
-            if let Some(width) = b.repair_width() {
-                // Only bytes beyond the shortest repair can be treated as wire padding.
-                let valid_padding = if incoming_len < width {
-                    b.repairs
-                        .values()
-                        .all(|r| r[incoming_len..width].iter().all(|&byte| byte == 0))
-                } else {
-                    symbol.data[width..].iter().all(|&byte| byte == 0)
-                };
-                if !valid_padding {
-                    return Err(invalid("inconsistent FEC repair padding"));
-                }
-            }
-            if let Some(existing) = b.repairs.get(&symbol.index) {
-                let existing_len = existing.len();
-                let shared = existing_len.min(incoming_len);
-                if existing[..shared] != symbol.data[..shared] {
-                    return Err(invalid("conflicting FEC repair"));
-                }
-                if incoming_len < existing_len {
-                    let freed = existing_len - incoming_len;
-                    let b = self.receive.get_mut(&block).unwrap();
-                    b.repairs.insert(symbol.index, symbol.data);
-                    b.min_repair_width = Some(
-                        b.min_repair_width
-                            .map_or(incoming_len, |w| w.min(incoming_len)),
-                    );
-                    b.bytes -= freed;
-                    self.retained_bytes -= freed;
-                }
-                return Ok(None);
-            }
-        }
-        if !self.admit(now, block, incoming_len, config) {
+    pub(crate) fn deliver_recovered(
+        self,
+        mut deliver: impl FnMut(RecoveredFrame) -> Result<(), TransportError>,
+    ) -> Result<Option<u64>, TransportError> {
+        let Some(recovered) = self.recovered else {
             return Ok(None);
-        }
-        let b = self.receive.get_mut(&block).unwrap();
-        b.k_eff = Some(k_eff);
-        b.repair_bound = Some(pn.min(b.repair_bound.unwrap_or(pn)));
-        b.min_repair_width = Some(
-            b.min_repair_width
-                .map_or(incoming_len, |w| w.min(incoming_len)),
-        );
-        b.repairs.insert(symbol.index, symbol.data);
-        let bytes = incoming_len + REPAIR_OVERHEAD;
-        b.bytes += bytes;
-        self.retained_bytes += bytes;
-        Ok(self.try_recover(block, config.k))
-    }
-
-    fn try_recover(&mut self, id: u64, k: u8) -> Option<Recovery> {
-        let b = &self.receive[&id];
-        let target_k = b.k_eff.unwrap_or(k as usize);
-        let source = &b.sources[..target_k];
-        debug_assert_eq!(
-            b.present_sources,
-            source.iter().filter(|s| s.is_some()).count()
-        );
-        let missing = target_k - b.present_sources;
-        if missing == 0 {
-            self.retire(id);
-            return None;
-        }
-        if b.repairs.len() < missing {
-            return None;
-        }
-        let width = b.repair_width()?;
-        let cost = missing * (source.len() * (width + 32) + missing * (width + missing));
-        if self.recovered.len() == MAX_METADATA
-            || cost > self.work
-            || self.bytes() + (missing + 1) * (width + missing + 128) > MAX_BYTES
-        {
-            self.retire(id);
-            self.stats.evicted += 1;
-            return None;
-        }
-        self.work -= cost;
-        let output = codec::recover(k, source, b.repairs.iter(), width)?;
-        let mut mask = [0; 4];
-        for (i, _) in &output {
-            mask[*i / 64] |= 1 << (*i % 64);
-        }
-        self.recovered.insert(id, (b.repair_bound.unwrap(), mask));
-        self.stats.recovered += output.len() as u64;
-        self.retire(id);
-        Some(Recovery {
-            block: id,
-            payloads: output.into_iter().map(|(_, data)| data).collect(),
-        })
-    }
-
-    pub(crate) fn deadline(&self) -> Option<Instant> {
-        // `pending`, `sent`, and `feedback` have monotonically assigned deadlines, so their
-        // `front()` already holds the minimum in O(1); `receive` holds at most `MAX_BLOCKS = 32`.
-        let mut min_dl = self.send_deadline;
-        let mut take_min = |cand: Option<Instant>| {
-            if let Some(t) = cand {
-                min_dl = Some(min_dl.map_or(t, |cur| cur.min(t)));
-            }
         };
-        take_min(self.pending.front().map(|(t, _)| *t));
-        take_min(self.sent.front_deadline());
-        take_min(self.feedback.front().map(|(t, _)| *t));
-        for b in self.receive.values() {
-            take_min(Some(b.deadline));
+        for payload in &recovered.payloads {
+            validate_recovered(payload.clone())?;
         }
-        min_dl
+        for payload in recovered.payloads {
+            deliver_recovered_payload(payload, &mut deliver)?;
+        }
+        Ok(Some(recovered.block))
+    }
+}
+
+/// Connection-level FEC facade isolating ShadowQUIC FEC lifecycle, framing, and recovery from
+/// core QUIC connection logic.
+pub(crate) struct Controller {
+    initial: DirectionalConfig,
+    state: Option<Box<State>>,
+}
+
+impl Controller {
+    pub(crate) fn new(initial: DirectionalConfig) -> Self {
+        Self {
+            initial,
+            state: None,
+        }
     }
 
-    pub(crate) fn expire(&mut self, now: Instant) {
-        let next_block = self.next_block;
-        // Both `deadline` and `repair.block` increase monotonically from front to back.
-        while let Some((t, repair)) = self.pending.front() {
-            if *t > now && next_block - repair.block <= HALF_BLOCK_ID_RANGE {
-                break;
-            }
-            let (_, repair) = self.pending.pop_front().unwrap();
-            self.retained_bytes -= repair.data.len() + REPAIR_OVERHEAD;
-            self.stats.evicted += 1;
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.state.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn source_reserve(&self) -> usize {
+        self.state.as_deref().map_or(0, State::reserve)
+    }
+
+    #[inline]
+    pub(crate) fn stats(&self) -> FecStats {
+        self.state
+            .as_deref()
+            .map_or_else(FecStats::default, |s| s.stats)
+    }
+
+    #[inline]
+    pub(crate) fn poll_timeout(&self, current: Option<Instant>, is_closed: bool) -> Option<Instant> {
+        let fec_deadline = self
+            .state
+            .as_deref()
+            .filter(|_| !is_closed)
+            .and_then(State::deadline);
+        match (current, fec_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
+    }
 
-        if !self.feedback.is_empty() {
-            while self.feedback.front().is_some_and(|(t, _)| *t <= now) {
-                self.feedback.pop_front();
-            }
-            if self.highest_receive_block >= HALF_BLOCK_ID_RANGE {
-                let highest = self.highest_receive_block;
-                self.feedback
-                    .retain(|(_, block)| highest - *block < HALF_BLOCK_ID_RANGE);
-            }
+    #[inline]
+    pub(crate) fn reset_work(&mut self) {
+        if let Some(state) = self.state.as_deref_mut() {
+            state.reset_work();
         }
+    }
 
-        self.sent.expire_before(now, &mut self.retained_bytes);
+    #[inline]
+    pub(crate) fn handle_timeout(&mut self, now: Instant) {
+        if let Some(state) = self.state.as_deref_mut() {
+            state.reset_work();
+            state.expire(now);
+        }
+    }
 
-        if !self.receive.is_empty() {
-            let mut expired = [0u64; MAX_BLOCKS];
-            let mut count = 0usize;
-            for (&id, b) in self.receive.iter() {
-                if b.deadline <= now {
-                    expired[count] = id;
-                    count += 1;
+    #[inline]
+    pub(crate) fn prepare_transmit(&mut self, now: Instant, capacity: usize) {
+        if let Some(state) = self.state.as_deref_mut() {
+            state.reset_work();
+            state.expire(now);
+            state.discard_oversize(capacity);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn can_send_ack(&self, has_1rtt_crypto: bool, frame_space: usize) -> bool {
+        has_1rtt_crypto
+            && frame_space >= REPAIR_ACK_SIZE
+            && self.state.as_deref().is_some_and(State::has_ack)
+    }
+
+    #[inline]
+    pub(crate) fn can_send_repair(&self, has_1rtt_crypto: bool, max_size: usize) -> bool {
+        has_1rtt_crypto
+            && self
+                .state
+                .as_deref()
+                .is_some_and(|s| s.has_repair(max_size))
+    }
+
+    pub(crate) fn arm_receive(
+        &mut self,
+        can_activate: bool,
+        config: FecConfig,
+    ) -> Result<(), FecError> {
+        self.configure(
+            can_activate,
+            DirectionalConfig {
+                rx: Some(config),
+                tx: None,
+            },
+        )
+    }
+
+    pub(crate) fn enable_transmit(
+        &mut self,
+        can_activate: bool,
+        config: FecConfig,
+    ) -> Result<(), FecError> {
+        self.configure(
+            can_activate,
+            DirectionalConfig {
+                tx: Some(config),
+                rx: None,
+            },
+        )
+    }
+
+    /// Activate preconfigured initial FEC settings once 1-RTT is established.
+    /// Returns `true` if transmit-side FEC was enabled.
+    pub(crate) fn activate_initial(&mut self, can_activate: bool) -> bool {
+        let initial = mem::take(&mut self.initial);
+        if initial.is_empty() {
+            return false;
+        }
+        self.configure(can_activate, initial).is_ok() && initial.tx.is_some()
+    }
+
+    fn configure(
+        &mut self,
+        can_activate: bool,
+        config: DirectionalConfig,
+    ) -> Result<(), FecError> {
+        if !can_activate {
+            return Err(FecError::NotEstablished);
+        }
+        if let Some(state) = self.state.as_deref_mut() {
+            state.config.merge(config)?;
+        } else {
+            self.state = Some(Box::new(State::new(config)));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn populate_packet(
+        &mut self,
+        is_1rtt: bool,
+        buf: &mut Vec<u8>,
+        max_size: usize,
+        largest_peer_pn: u64,
+        stats: &mut FrameStats,
+    ) -> PacketPlan {
+        if !is_1rtt {
+            return PacketPlan::Continue {
+                reserve: 0,
+                wrote_ack: false,
+            };
+        }
+        let Some(state) = self.state.as_deref_mut() else {
+            return PacketPlan::Continue {
+                reserve: 0,
+                wrote_ack: false,
+            };
+        };
+        // Repairs are standalone and use the same packet builder and congestion accounting.
+        if let Some(repair) = state.pop_repair(max_size.saturating_sub(buf.len()), largest_peer_pn)
+        {
+            repair.encode(buf);
+            stats.repair_symbol += 1;
+            return PacketPlan::RepairWritten;
+        }
+        let reserve = state.reserve();
+        let effective_max = max_size.saturating_sub(reserve);
+        let wrote_ack = if buf.len() + REPAIR_ACK_SIZE <= effective_max
+            && let Some(block) = state.pop_ack()
+        {
+            encode_repair_ack(buf, block);
+            stats.repair_ack += 1;
+            true
+        } else {
+            false
+        };
+        PacketPlan::Continue { reserve, wrote_ack }
+    }
+
+    #[inline]
+    pub(crate) fn protect_packet(
+        &mut self,
+        now: Instant,
+        buffer: &mut Vec<u8>,
+        payload_start: usize,
+        max_size: usize,
+        stream_frames: &[StreamMeta],
+        stats: &mut FrameStats,
+    ) {
+        if buffer.len() + SourceSymbolId::SIZE <= max_size
+            && let Some(state) = self.state.as_deref_mut()
+            && let Some(id) = state.protect(now, &buffer[payload_start..], stream_frames)
+        {
+            id.encode(buffer);
+            stats.source_symbol_id += 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn on_packet_received(
+        &mut self,
+        now: Instant,
+        number: u64,
+        is_1rtt: bool,
+        dedup_floor: u64,
+        payload: &Bytes,
+    ) -> Result<PacketRx, TransportError> {
+        let Some(state) = self.state.as_deref_mut() else {
+            return Ok(PacketRx::default());
+        };
+        state.expire(now);
+        state.prune_recovered(dedup_floor);
+        // On an armed receiver, discover the terminal SID before delivering any DATAGRAMs.
+        // The coded prefix includes controls that recovery must not replay.
+        if is_1rtt && state.config.rx.is_some() {
+            scan_incoming_packet(payload, |id, source| state.source(now, number, id, source))
+        } else {
+            Ok(PacketRx::default())
+        }
+    }
+
+    pub(crate) fn on_frame(
+        &mut self,
+        now: Instant,
+        number: u64,
+        frame: Frame,
+        rx: &mut PacketRx,
+    ) -> Result<Vec<StreamMeta>, TransportError> {
+        match frame {
+            Frame::SourceSymbolId(_) => {
+                if rx.source_end == 0 {
+                    warn!("ignoring SRC_SYMBOL_ID before receive-side FEC is enabled");
                 }
+                Ok(Vec::new())
             }
-            for &id in &expired[..count] {
-                self.retire(id);
-                self.stats.evicted += 1;
-                self.stats.failed_blocks += 1;
+            Frame::RepairAck(block) => {
+                let state = self.state.as_deref_mut().ok_or_else(|| {
+                    TransportError::PROTOCOL_VIOLATION("inactive FEC feedback")
+                })?;
+                state.ack(now, number, block)
+            }
+            Frame::RepairSymbol(symbol) => {
+                if let Some(state) = self
+                    .state
+                    .as_deref_mut()
+                    .filter(|s| s.config.rx.is_some())
+                {
+                    rx.recovered = state.repair(now, number, symbol)?;
+                } else {
+                    warn!("ignoring REPAIR_SYMBOL before receive-side FEC is enabled");
+                }
+                Ok(Vec::new())
             }
         }
+    }
 
-        if self.send_deadline.is_some_and(|t| t <= now) {
-            self.seal(now);
+    #[inline]
+    pub(crate) fn queue_ack(&mut self, now: Instant, block: u64) {
+        if let Some(state) = self.state.as_deref_mut() {
+            state.queue_ack(now, block);
         }
     }
-}
-
-// Choose the closest generation, breaking half-window ties toward the larger ID.
-fn reconstruct_block_id(wire_block: u64, largest: u64) -> u64 {
-    let candidate = (largest & !MAX_FEC_BLOCK) | wire_block;
-    if largest >= HALF_BLOCK_ID_RANGE
-        && candidate <= largest - HALF_BLOCK_ID_RANGE
-        && candidate <= u64::MAX - BLOCK_ID_MODULUS
-    {
-        candidate + BLOCK_ID_MODULUS
-    } else if candidate > largest.saturating_add(HALF_BLOCK_ID_RANGE)
-        && candidate >= BLOCK_ID_MODULUS
-    {
-        candidate - BLOCK_ID_MODULUS
-    } else {
-        candidate
-    }
-}
-
-fn invalid(reason: &'static str) -> TransportError {
-    TransportError::FRAME_ENCODING_ERROR(reason)
 }

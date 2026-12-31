@@ -43,7 +43,7 @@ pub struct TransportConfig {
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
     pub(crate) max_outgoing_bytes_per_second: Option<u64>,
     #[cfg(any(test, feature = "__test-fec"))]
-    pub(crate) fec_packet_observer: Option<Arc<dyn Fn(&[u8], bool, bool) + Send + Sync>>,
+    pub(crate) fec_packet_observer: Option<crate::fec::PacketObserver>,
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
@@ -62,17 +62,6 @@ pub struct TransportConfig {
 }
 
 impl TransportConfig {
-    /// Private test instrumentation: encrypted packet identity and plaintext source/repair classification.
-    #[doc(hidden)]
-    #[cfg(any(test, feature = "__test-fec"))]
-    pub fn fec_packet_observer(
-        &mut self,
-        observer: Arc<dyn Fn(&[u8], bool, bool) + Send + Sync>,
-    ) -> &mut Self {
-        self.fec_packet_observer = Some(observer);
-        self
-    }
-
     /// Maximum number of incoming bidirectional streams that may be open concurrently
     ///
     /// Must be nonzero for the peer to open any bidirectional streams.
